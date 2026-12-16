@@ -3,6 +3,7 @@ Scheduler - Request scheduling and batch management with Paged Attention KV Cach
 """
 
 import logging
+import os
 import queue
 import threading
 from contextlib import ExitStack, contextmanager
@@ -241,6 +242,18 @@ class Scheduler:
         self.speculative_cache_ops = SpeculativeCacheOps(self)
         self.block_size = block_size
         self.max_num_batched_tokens = max_num_batched_tokens
+        # VideoNSA prefill is packed as one flat sequence. Admitting several
+        # prompts per step would make the dense/ACLNN attention run across
+        # request boundaries (a single causal mask over the packed tokens).
+        # ``INFINILM_PREFILL_MAX_REQUESTS`` caps the prompts per prefill step;
+        # 0 keeps the historical unlimited behaviour. Decode batching is not
+        # affected.
+        try:
+            self.prefill_request_limit = int(
+                os.getenv("INFINILM_PREFILL_MAX_REQUESTS", "0")
+            )
+        except ValueError:
+            self.prefill_request_limit = 0
         self._decode_admission_sequence = 0
         self._decode_priority = {}
         self._paused_running_requests: List[InferenceRequest] = []
@@ -505,6 +518,11 @@ class Scheduler:
             waiting_to_inspect > 0
             and len(scheduled_requests) < self.max_batch_size
             and current_num_batched_tokens < self.max_num_batched_tokens
+            and (
+                self.prefill_request_limit <= 0
+                or len(scheduled_requests) - num_decode_requests
+                < self.prefill_request_limit
+            )
         ):
             waiting_to_inspect -= 1
             try:

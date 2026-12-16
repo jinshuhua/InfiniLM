@@ -195,16 +195,12 @@ class LLMEngine:
                 has_mamba_cache=has_mamba_cache,
                 num_mamba_cache_blocks=num_mamba_cache_blocks,
                 enable_prefix_caching=config.enable_prefix_caching,
-                nsa_owner_pool_epoch=(
-                    model_engine.get_nsa_pool_epoch()
-                    if model_engine.model_type == "videonsa"
-                    else None
-                ),
+                nsa_owner_pool_epoch=None,
                 chunked_prefill_size=config.chunked_prefill_size,
                 enable_mixed_batching=config.enable_mixed_batching,
             )
-            if model_engine.model_type == "videonsa":
-                self.model_runner.bind_nsa_scheduler(self.scheduler)
+            # The legacy NSA owner-epoch route is not used: VideoNSA runs on
+            # the standard paged KV cache.
             logger.info(f"Using Paged KV Cache with num_blocks={config.num_blocks}")
             if has_mamba_cache:
                 logger.info(

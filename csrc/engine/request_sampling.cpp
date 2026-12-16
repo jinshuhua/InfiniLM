@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <stdexcept>
@@ -44,6 +45,22 @@ void sample_request_token(
         // Provider Argmax supports the common one-dimensional reduction. Keep
         // each result scalar (including B=1), matching a full-row reduction.
         auto flat_indices = indices->view({num_rows});
+        const bool batch_topk = [] {
+            const char* value = std::getenv("INFINILM_BATCH_TOPK");
+            return value != nullptr && value[0] == '1';
+        }();
+        if (batch_topk && batched && num_rows > 0 &&
+            logits->is_contiguous() && flat_indices->is_contiguous() &&
+            indices->dtype() == DataType::kInt64) {
+            auto values = Tensor::empty(runtime, {num_rows, 1}, dtype);
+            auto out_indices = flat_indices->view({num_rows, 1});
+            execution::submit<infini::ops::Topk>(
+                runtime, execution::RecordingPolicy::AllowHostReplay,
+                infini::ops::Topk::DefaultConfig(device_type),
+                logits, int64_t{1}, int64_t{1}, true, true, values,
+                out_indices);
+            return;
+        }
         for (size_t row = 0; row < num_rows; ++row) {
             auto row_logits = batched
                                 ? logits->narrow({{0, row, 1}})->view({logits->size(1)})

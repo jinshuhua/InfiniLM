@@ -870,6 +870,9 @@ def _remap_mamba(state_dict, config=None, *, defer_tie=False):
     remapped = {}
     for key, tensor in state_dict.items():
         new_key = key
+        # HuggingFace Mamba uses `backbone.embedding.weight` (singular); the
+        # InfiniLM module tree names it `backbone.embeddings`.
+        new_key = new_key.replace("backbone.embedding.", "backbone.embeddings.")
         new_key = new_key.replace(".mixer.conv1d.weight", ".mixer.conv1d_weight")
         new_key = new_key.replace(".mixer.conv1d.bias", ".mixer.conv1d_bias")
         if defer_tie and new_key in remapped:

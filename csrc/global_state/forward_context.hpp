@@ -1,5 +1,8 @@
 #pragma once
 #include <stdexcept>
+#include <cstdint>
+#include <optional>
+#include <vector>
 
 #include "../engine/nsa_owner_input.hpp"
 #include "../models/infinilm_model.hpp"
@@ -35,6 +38,9 @@ struct AttentionMetadata {
     std::optional<infinilm::runtime::Tensor> past_sequence_lengths;
     /// ToTal Lengths for each request sequence, of shape `[num_requests]`.
     std::optional<infinilm::runtime::Tensor> total_sequence_lengths;
+    /// Host mirror of total_sequence_lengths when the caller supplied it on CPU.
+    /// Lets backends that need host-side lengths skip a per-step D2H sync.
+    std::optional<std::vector<int32_t>> host_total_sequence_lengths;
     /// Offsets of each request in a continous-batched sequence, of shape `[num_requests + 1]`.
     std::optional<infinilm::runtime::Tensor> input_offsets;
     /// Cumulative total sequence lengths for each request, of shape `[num_requests + 1]`.
@@ -125,6 +131,15 @@ struct ForwardContext {
     std::vector<infinilm::runtime::Tensor> kv_cache_vec;
     std::vector<infinilm::runtime::Tensor> conv_state_vec;
     std::vector<infinilm::runtime::Tensor> ssm_state_vec;
+    // VideoNSA materialize-decode host snapshot (computed once per forward to
+    // avoid a per-layer D2H of block tables / sequence lengths).
+    std::optional<std::vector<int32_t>> videonsa_host_totals;
+    std::optional<std::vector<int32_t>> videonsa_host_bt;
+    size_t videonsa_host_bt_width{0};
+    std::optional<infinilm::runtime::Tensor> videonsa_cu_q;
+    std::optional<infinilm::runtime::Tensor> videonsa_cu_k;
+    int64_t videonsa_maxk{0};
+    std::optional<infinilm::runtime::Tensor> videonsa_gather_idx;
 };
 
 } // namespace infinilm::global_state

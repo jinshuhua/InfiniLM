@@ -143,6 +143,18 @@ target("_infinilm")
     add_includedirs("csrc")
     add_includedirs(INFINI_ROOT .. "/include")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
+    local ascend_include = nil
+    if os.isdir(ASCEND_ROOT .. "/aarch64-linux/include/acl") then
+        ascend_include = ASCEND_ROOT .. "/aarch64-linux/include"
+    elseif os.isdir(ASCEND_ROOT .. "/include/acl") then
+        ascend_include = ASCEND_ROOT .. "/include"
+    end
+    if ascend_include then
+        add_includedirs(ascend_include)
+        add_linkdirs(ASCEND_ROOT .. "/lib64")
+        add_links("opapi", "ascendcl")
+        add_defines("INFINILM_HAVE_ASCEND")
+    end
 
     add_files("csrc/**.cpp|runtime/**.cpp")
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")

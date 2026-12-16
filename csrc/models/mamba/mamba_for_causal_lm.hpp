@@ -58,6 +58,18 @@ public:
                                       const global_state::ForwardContext &forward_context,
                                       const state_routing::Plan *route = nullptr) const;
 
+    // Split pieces used by MambaModel to fuse the residual add of one block with
+    // the RMSNorm of the next via FusedAddRmsNorm (one dispatch instead of two).
+    infinilm::runtime::Tensor norm_forward(infinilm::runtime::Runtime &runtime,
+                                           const infinilm::runtime::Tensor &x) const;
+    infinilm::runtime::Tensor mixer_forward(infinilm::runtime::Runtime &runtime,
+                                            const infinilm::runtime::Tensor &normed,
+                                            const global_state::ForwardContext &forward_context,
+                                            const state_routing::Plan *route) const;
+    void add_norm_inplace(infinilm::runtime::Runtime &runtime,
+                          infinilm::runtime::Tensor &x,
+                          infinilm::runtime::Tensor &residual) const;
+
 private:
     std::shared_ptr<infinilm::layers::RMSNorm> norm_;
     std::shared_ptr<MambaMixer> mixer_;

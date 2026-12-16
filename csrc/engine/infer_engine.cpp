@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <future>
 #include <limits>
 #include <stdexcept>
@@ -158,10 +159,9 @@ InferEngine::InferEngine(
     if (kv_cache_dtype.has_value()) {
         this->model_config_->set_kv_quant_scheme(kv_cache_dtype.value());
     }
-    if (model_config_->get<std::string>("model_type") == "videonsa"
-        && dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config_.get()) != nullptr) {
-        nsa_pool_epoch_ = issue_nsa_pool_epoch();
-    }
+    // VideoNSA runs on the standard paged KV cache in this implementation;
+    // its NSA prefill is handled in videonsa_attention/nsa_aclnn.  The legacy
+    // managed NSA owner-epoch pool route is intentionally not activated.
     // Create one RankWorker per rank
     int local_tp_size = communication_group_.tp_size();
     barrier_ = std::make_unique<RankBarrier>((size_t)local_tp_size);
@@ -410,6 +410,26 @@ InferEngine::Input::to_model_input(
         return result;
     };
 
+    // The processor builds these small metadata tensors on the host and the
+    // engine then copies them to the device.  Keep the host values too so an
+    // attention backend that needs host-side lengths (e.g. ACLNN's
+    // aclIntArray contract) can avoid a device-to-host sync every decode step.
+    std::optional<std::vector<int32_t>> host_total_sequence_lengths;
+    if (total_sequence_lengths.has_value()
+        && total_sequence_lengths.value()->device().type() == infinilm::runtime::Device::Type::kCpu
+        && total_sequence_lengths.value()->dtype() == infinilm::runtime::DataType::kInt32
+        && total_sequence_lengths.value()->ndim() == 1
+        && total_sequence_lengths.value()->is_contiguous()) {
+        const auto &lengths = total_sequence_lengths.value();
+        const auto count = static_cast<size_t>(lengths->numel());
+        host_total_sequence_lengths.emplace(count);
+        if (count > 0) {
+            std::memcpy(host_total_sequence_lengths->data(),
+                        lengths->data(),
+                        count * sizeof(int32_t));
+        }
+    }
+
     const bool is_prefill = input_ids.has_value()
                          && total_sequence_lengths.has_value()
                          && input_ids.value()->numel()
@@ -462,6 +482,10 @@ InferEngine::Input::to_model_input(
     attn_metadata.first_past_sequence_length = first_past_sequence_length;
     attn_metadata.first_total_sequence_length = first_total_sequence_length;
     attn_metadata.logical_kv_upper_bound = logical_kv_upper_bound;
+    if (host_total_sequence_lengths.has_value()) {
+        attn_metadata.host_total_sequence_lengths =
+            std::move(host_total_sequence_lengths);
+    }
 
     forward_context.mamba_metadata = {
         input.input_offsets,

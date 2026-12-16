@@ -52,10 +52,9 @@ class ModelRunner:
         self.kv_transfer_config = config.kv_transfer_config
         logger.info(f"kv_transfer_config: {self.kv_transfer_config}")
 
-        self._nsa_paged_owner = (
-            config.cache_type == "paged"
-            and read_hf_config(config.model_path).get("model_type") == "videonsa"
-        )
+        # VideoNSA runs on the standard paged KV cache in this implementation;
+        # the legacy managed NSA paged-owner route is not activated.
+        self._nsa_paged_owner = False
         if self._nsa_paged_owner and (
             config.draft_model_path is not None
             or (
