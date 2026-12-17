@@ -4,6 +4,7 @@
 #include "runtime/utils.hpp"
 
 #include "../execution/submit.hpp"
+#include <base/cast.h>
 
 #include <cmath>
 #include <cstdint>
@@ -59,6 +60,27 @@ void sample_request_token(
                 infini::ops::Topk::DefaultConfig(device_type),
                 logits, int64_t{1}, int64_t{1}, true, true, values,
                 out_indices);
+            return;
+        }
+        const bool batch_cast_argmax = [] {
+            const char* value = std::getenv("INFINILM_BATCH_CAST_ARGMAX");
+            return value != nullptr && value[0] == '1';
+        }();
+        if (batch_cast_argmax && batched && num_rows > 1 &&
+            dtype == DataType::kBFloat16 && logits->is_contiguous() &&
+            flat_indices->is_contiguous()) {
+            auto cast_logits = Tensor::empty(runtime, logits->shape(), DataType::kFloat32);
+            execution::submit<infini::ops::Cast>(
+                runtime, execution::RecordingPolicy::AllowHostReplay,
+                infini::ops::Cast::DefaultConfig(device_type), logits, cast_logits);
+            for (size_t row = 0; row < num_rows; ++row) {
+                auto row_logits = cast_logits->narrow({{0, row, 1}})->view({logits->size(1)});
+                auto row_index = flat_indices->narrow({{0, row, 1}})->view({});
+                execution::submit<infini::ops::Argmax>(
+                    runtime, execution::RecordingPolicy::AllowHostReplay,
+                    infini::ops::Argmax::DefaultConfig(device_type),
+                    row_logits, std::optional<int64_t>{}, false, row_index);
+            }
             return;
         }
         for (size_t row = 0; row < num_rows; ++row) {
