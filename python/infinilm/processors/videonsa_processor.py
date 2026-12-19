@@ -1,8 +1,10 @@
 import base64
+import contextlib
 import hashlib
 import mimetypes
 import os
 import sys
+import threading
 import urllib.parse
 
 import torch
@@ -11,16 +13,21 @@ from typing_extensions import override
 
 from .processor import InfinilmProcessor
 
+# VideoNSA benefits from the larger image budget; other models keep their own
+# preprocessing defaults unless the user sets INFINILM_VIDEONSA_IMAGE_MAX_PIXELS.
+_DEFAULT_IMAGE_MAX_PIXELS = "2000000"
+
 # ---------------------------------------------------------------------------
-# Media input compatibility (see 适配记录.md §26.1)
+# Media input compatibility.
 #
-# `vllm bench --dataset-name random-mm` inlines media as
+# OpenAI-compatible clients may inline media as
 # `data:video/mp4;base64,...` / `data:image/png;base64,...` URLs. The HF
-# processor cannot consume those (it expects a path/URL/PIL object), so we
-# materialize them into temp files first. We also patch two HF helpers:
+# processor expects paths/URLs/PIL objects, so these inputs are materialized
+# into temporary files first. Two narrow compatibility shims are also needed
+# for the pinned transformers/av stack:
 #   * `av.open` without the `metadata_errors` kwarg (not present in av<=19.x)
-#   * force the opencv backend for `load_video` (av/torchvision paths fail on
-#     some containers), unless the caller explicitly asked for another backend.
+#   * the opencv backend for `load_video` (other backends are unavailable in
+#     some containers), unless the caller explicitly asks for another backend.
 # ---------------------------------------------------------------------------
 
 
@@ -68,36 +75,34 @@ def _materialize_mm_url(url):
     return path
 
 
-def _patch_av_open() -> None:
+_MEDIA_COMPAT_LOCK = threading.RLock()
+
+
+def _install_av_open_compat():
     try:
         import av
     except Exception:
-        return
-    if getattr(av, "_infinilm_open_patched", False):
-        return
+        return None
     original = getattr(av, "open", None)
     if original is None:
-        return
+        return None
 
     def open_without_metadata_errors(*args, **kwargs):
         kwargs.pop("metadata_errors", None)
         return original(*args, **kwargs)
 
-    open_without_metadata_errors._infinilm_original = original
     av.open = open_without_metadata_errors
-    av._infinilm_open_patched = True
+    return lambda: setattr(av, "open", original)
 
 
-def _patch_load_video_opencv() -> None:
+def _install_load_video_opencv_compat():
     try:
         import transformers.video_processing_utils as video_utils
     except Exception:
-        return
-    if getattr(video_utils, "_infinilm_opencv_patched", False):
-        return
+        return None
     original = getattr(video_utils, "load_video", None)
     if original is None:
-        return
+        return None
 
     def load_video(video, *args, **kwargs):
         kwargs.setdefault("backend", "opencv")
@@ -107,19 +112,44 @@ def _patch_load_video_opencv() -> None:
             kwargs.pop("backend", None)
             return original(video, *args, **kwargs)
 
-    load_video._infinilm_original = original
-    video_utils.load_video = load_video
-    video_utils._infinilm_opencv_patched = True
-    # Modules that did `from ... import load_video` before the patch keep a
-    # direct reference; rebind those too.
+    rebound = []
     for module in list(sys.modules.values()):
         try:
             if module is not None and getattr(module, "load_video", None) is original:
                 setattr(module, "load_video", load_video)
+                rebound.append(module)
         except Exception:
             continue
+    video_utils.load_video = load_video
+
+    def restore():
+        for module in reversed(rebound):
+            try:
+                setattr(module, "load_video", original)
+            except Exception:
+                pass
+        video_utils.load_video = original
+
+    return restore
 
 
+@contextlib.contextmanager
+def _media_compat():
+    """Keep the av/load_video shims scoped to VideoNSA preprocessing calls."""
+    with _MEDIA_COMPAT_LOCK:
+        restores = []
+        try:
+            for install in (
+                _install_av_open_compat,
+                _install_load_video_opencv_compat,
+            ):
+                restore = install()
+                if restore is not None:
+                    restores.append(restore)
+            yield
+        finally:
+            for restore in reversed(restores):
+                restore()
 
 
 def decode_video_frames(video_path, num_frames=None):
@@ -179,10 +209,6 @@ def decode_video_frames(video_path, num_frames=None):
 
 class VideoNSAProcessor(InfinilmProcessor):
     def __init__(self, model_dir_path: str):
-        # Apply the media compatibility patches only for this processor, not at
-        # module import time (other models may import decode_video_frames).
-        _patch_av_open()
-        _patch_load_video_opencv()
         self.config = AutoConfig.from_pretrained(model_dir_path, trust_remote_code=True)
         self.processor = AutoProcessor.from_pretrained(
             model_dir_path, trust_remote_code=True
@@ -199,7 +225,9 @@ class VideoNSAProcessor(InfinilmProcessor):
 
     def _configure_media_processors_from_env(self):
         image_processor = getattr(self.processor, "image_processor", None)
-        image_max_pixels = os.getenv("INFINILM_VIDEONSA_IMAGE_MAX_PIXELS")
+        image_max_pixels = os.getenv(
+            "INFINILM_VIDEONSA_IMAGE_MAX_PIXELS", _DEFAULT_IMAGE_MAX_PIXELS
+        )
         image_min_pixels = os.getenv("INFINILM_VIDEONSA_IMAGE_MIN_PIXELS")
         if image_processor is not None and image_max_pixels:
             value = int(image_max_pixels)
@@ -284,14 +312,16 @@ class VideoNSAProcessor(InfinilmProcessor):
                 return [_materialize_mm_url(item) for item in media]
             return _materialize_mm_url(media)
 
-        results = self.processor(
-            text=prompt,
-            images=_prepare_media(images),
-            videos=_prepare_media(videos),
-            return_tensors=return_tensors,
-            return_mm_token_type_ids=False,
-            **kwargs,
-        )
+        compat = _media_compat() if videos else contextlib.nullcontext()
+        with compat:
+            results = self.processor(
+                text=prompt,
+                images=_prepare_media(images),
+                videos=_prepare_media(videos),
+                return_tensors=return_tensors,
+                return_mm_token_type_ids=False,
+                **kwargs,
+            )
         input_ids = results["input_ids"]
         bounds = []
         for row in input_ids:
@@ -585,50 +615,49 @@ class VideoNSAProcessor(InfinilmProcessor):
                                 infinicore.from_torch(bound)
                             )
                             mm_data.setdefault("image_req_ids", []).append(req_id)
-                            # Official mixed NSA applies to any vision row.
-                            # The ACLNN image path was fixed on 2026-12-10
-                            # (topk layout + flash mask 128-alignment + select
-                            # clamp) and 5 real screenshots now match the dense
-                            # baseline, so images use NSA by default.
-                            # VIDEONSA_IMAGE_NSA=0 forces the dense path.
-                            if (pixel_values_videos is not None
-                                    or os.environ.get("VIDEONSA_IMAGE_NSA", "1") == "1"):
-                              # Official/vLLM vision mask = mrope position
-                              # inequality (~(t==h==w)), NOT raw image bounds:
-                              # each image's first (top-left) patch has
-                              # t==h==w and is officially classified as text.
-                              base = seq_offsets[-2]
-                              n = min(
-                                  compute_len,
-                                  len(prompt_positions[0]) - num_cached,
-                              )
-                              flags = [
-                                  not (
-                                      int(prompt_positions[0][num_cached + i])
-                                      == int(prompt_positions[1][num_cached + i])
-                                      == int(prompt_positions[2][num_cached + i])
-                                  )
-                                  for i in range(max(0, n))
-                              ]
-                              i = 0
-                              n = len(flags)
-                              while i < n:
-                                  if flags[i]:
-                                      j = i + 1
-                                      while j < n and flags[j]:
-                                          j += 1
-                                      mm_data.setdefault(
-                                          "visual_token_ranges", []
-                                      ).extend([base + i, base + j])
-                                      if os.environ.get("INFINILM_MM_DEBUG") == "1":
-                                          print(
-                                              f"[MMDBG] vis_range=[{base+i},{base+j}) "
-                                              f"offset={base} prompt_len={len(req_tokens)}",
-                                              flush=True,
-                                          )
-                                      i = j
-                                  else:
-                                      i += 1
+                            # Mixed NSA applies to every vision row. Images use
+                            # NSA by default; VIDEONSA_IMAGE_NSA=0 forces the
+                            # dense path.
+                            if (
+                                pixel_values_videos is not None
+                                or os.environ.get("VIDEONSA_IMAGE_NSA", "1") == "1"
+                            ):
+                                # Vision tokens are identified by mrope position
+                                # inequality (~(t == h == w)), matching the
+                                # official mask; raw image bounds would classify
+                                # the top-left patch as text.
+                                base = seq_offsets[-2]
+                                n = min(
+                                    compute_len,
+                                    len(prompt_positions[0]) - num_cached,
+                                )
+                                flags = [
+                                    not (
+                                        int(prompt_positions[0][num_cached + i])
+                                        == int(prompt_positions[1][num_cached + i])
+                                        == int(prompt_positions[2][num_cached + i])
+                                    )
+                                    for i in range(max(0, n))
+                                ]
+                                i = 0
+                                n = len(flags)
+                                while i < n:
+                                    if flags[i]:
+                                        j = i + 1
+                                        while j < n and flags[j]:
+                                            j += 1
+                                        mm_data.setdefault(
+                                            "visual_token_ranges", []
+                                        ).extend([base + i, base + j])
+                                        if os.environ.get("INFINILM_MM_DEBUG") == "1":
+                                            print(
+                                                f"[MMDBG] vis_range=[{base+i},{base+j}) "
+                                                f"offset={base} prompt_len={len(req_tokens)}",
+                                                flush=True,
+                                            )
+                                        i = j
+                                    else:
+                                        i += 1
             else:
                 seq_len = req.get_total_length()
                 last_token = (

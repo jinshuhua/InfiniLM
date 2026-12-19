@@ -429,10 +429,9 @@ class BaseConfig:
         self.parser.add_argument(
             "--image-max-pixels",
             type=int,
-            default=2000000,
-            help="maximum image pixels for VideoNSA/Qwen-VL preprocessing "
-                 "(2M keeps large images detailed; the official 12.8M cap "
-                 "hits an InfiniLM vision-MLP large-shape failure)",
+            default=None,
+            help="maximum image pixels for multimodal preprocessing; "
+                 "model-specific defaults apply when unset",
         )
         self.parser.add_argument(
             "--image-min-pixels",

@@ -186,6 +186,7 @@ class LLMEngine:
                 raise ValueError(
                     "mixed batching requires the standard paged text processor and attention path"
                 )
+            nsa_owner_enabled = getattr(self.model_runner, "_nsa_paged_owner", False)
             self.scheduler = Scheduler(
                 max_batch_size=config.max_batch_size,
                 num_blocks=config.num_blocks,
@@ -195,12 +196,16 @@ class LLMEngine:
                 has_mamba_cache=has_mamba_cache,
                 num_mamba_cache_blocks=num_mamba_cache_blocks,
                 enable_prefix_caching=config.enable_prefix_caching,
-                nsa_owner_pool_epoch=None,
+                nsa_owner_pool_epoch=(
+                    model_engine.get_nsa_pool_epoch()
+                    if nsa_owner_enabled
+                    else None
+                ),
                 chunked_prefill_size=config.chunked_prefill_size,
                 enable_mixed_batching=config.enable_mixed_batching,
             )
-            # The legacy NSA owner-epoch route is not used: VideoNSA runs on
-            # the standard paged KV cache.
+            if nsa_owner_enabled:
+                self.model_runner.bind_nsa_scheduler(self.scheduler)
             logger.info(f"Using Paged KV Cache with num_blocks={config.num_blocks}")
             if has_mamba_cache:
                 logger.info(

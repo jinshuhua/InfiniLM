@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Consolidated user-facing switches for InfiniLM (VideoNSA).
 
-Keep the user surface small; all legacy per-feature env names are still read by
-the C++ code, but users should only need:
+Keep the user surface small; the C++ code still reads the remaining
+per-feature env flags, but users should only need:
 
     VIDEONSA_MODE   official (default) | flash | faithful | dense
     VIDEONSA_ACLNN  1 (default) | 0
@@ -18,7 +18,6 @@ _MODE_PRESETS = {
         "VIDEONSA_DECODE": "varlen_paged",
         "VIDEONSA_PREFILL_NSA": "1",
         "VIDEONSA_IMAGE_NSA": "1",
-        "VIDEONSA_PREFILL_IMPL": "official",
         "VIDEONSA_PREFILL_SEGMENT": "1",
         "VIDEONSA_FLASH_RESIDUAL": "0",
         "VIDEONSA_ROPE_OPS": "1",
@@ -27,7 +26,6 @@ _MODE_PRESETS = {
         "VIDEONSA_DECODE": "flash",
         "VIDEONSA_PREFILL_NSA": "1",
         "VIDEONSA_IMAGE_NSA": "1",
-        "VIDEONSA_PREFILL_IMPL": "official",
         "VIDEONSA_PREFILL_SEGMENT": "1",
         "VIDEONSA_FLASH_RESIDUAL": "0",
         "VIDEONSA_ROPE_OPS": "1",
@@ -36,7 +34,6 @@ _MODE_PRESETS = {
         "VIDEONSA_DECODE": "nsa_faithful",
         "VIDEONSA_PREFILL_NSA": "0",
         "VIDEONSA_IMAGE_NSA": "0",
-        "VIDEONSA_PREFILL_IMPL": "official",
         "VIDEONSA_PREFILL_SEGMENT": "0",
         "VIDEONSA_FLASH_RESIDUAL": "0",
         "VIDEONSA_ROPE_OPS": "1",
@@ -45,7 +42,6 @@ _MODE_PRESETS = {
         "VIDEONSA_DECODE": "materialize",
         "VIDEONSA_PREFILL_NSA": "0",
         "VIDEONSA_IMAGE_NSA": "0",
-        "VIDEONSA_PREFILL_IMPL": "official",
         "VIDEONSA_PREFILL_SEGMENT": "0",
         "VIDEONSA_FLASH_RESIDUAL": "0",
         "VIDEONSA_ROPE_OPS": "1",
@@ -53,16 +49,7 @@ _MODE_PRESETS = {
 }
 
 _ACLNN_ON = {
-    "VIDEONSA_ACLNN_DEVICE_GATE": "1",
-    "VIDEONSA_ACLNN_DEVICE_REPACK": "1",
-    "VIDEONSA_ACLNN_RESET_BUDGET_PER_REQUEST": "1",
-    "VIDEONSA_ACLNN_MASK_MODE": "0",
     "VIDEONSA_ACLNN_MAX_SEQ": "8192",
-}
-_ACLNN_OFF = {
-    "VIDEONSA_ACLNN_DEVICE_GATE": "0",
-    "VIDEONSA_ACLNN_DEVICE_REPACK": "0",
-    "VIDEONSA_ACLNN_RESET_BUDGET_PER_REQUEST": "0",
 }
 
 _DEBUG_VARS = (
@@ -75,7 +62,6 @@ _DEBUG_VARS = (
     "VIDEONSA_ACLNN_DBG",
     "VIDEONSA_NSA_DBG",
     "VIDEONSA_FLASHDBG",
-    "VIDEONSA_BATCH_PARITY",
     "VIDEONSA_VIS_TRACE",
     "VIDEONSA_VIS_TIME",
     "VIDEONSA_VIS_BLOCK_TIME",
@@ -84,7 +70,6 @@ _DEBUG_VARS = (
     "VIDEONSA_PREFILL_TIME",
     "VIDEONSA_PREFILL_MODE_LOG",
     "VIDEONSA_NSA_BT",
-    "VIDEONSA_ACLNN_WS_LOG",
 )
 
 
@@ -113,9 +98,6 @@ def apply_env_aliases() -> None:
     aclnn = os.environ.get("VIDEONSA_ACLNN", "").strip()
     if aclnn == "1":
         for key, value in _ACLNN_ON.items():
-            os.environ.setdefault(key, value)
-    elif aclnn == "0":
-        for key, value in _ACLNN_OFF.items():
             os.environ.setdefault(key, value)
 
     if os.environ.get("INFINILM_DEBUG", "") == "1":

@@ -46,23 +46,19 @@ void sample_request_token(
         // Provider Argmax supports the common one-dimensional reduction. Keep
         // each result scalar (including B=1), matching a full-row reduction.
         auto flat_indices = indices->view({num_rows});
-        const bool batch_topk = [] {
-            const char* value = std::getenv("INFINILM_BATCH_TOPK");
+        static const bool batch_argmax_2d = [] {
+            const char* value = std::getenv("INFINILM_BATCH_ARGMAX_2D");
             return value != nullptr && value[0] == '1';
         }();
-        if (batch_topk && batched && num_rows > 0 &&
-            logits->is_contiguous() && flat_indices->is_contiguous() &&
-            indices->dtype() == DataType::kInt64) {
-            auto values = Tensor::empty(runtime, {num_rows, 1}, dtype);
-            auto out_indices = flat_indices->view({num_rows, 1});
-            execution::submit<infini::ops::Topk>(
+        if (batch_argmax_2d && batched && num_rows > 1 &&
+            logits->is_contiguous() && flat_indices->is_contiguous()) {
+            execution::submit<infini::ops::Argmax>(
                 runtime, execution::RecordingPolicy::AllowHostReplay,
-                infini::ops::Topk::DefaultConfig(device_type),
-                logits, int64_t{1}, int64_t{1}, true, true, values,
-                out_indices);
+                infini::ops::Argmax::DefaultConfig(device_type),
+                logits, std::optional<int64_t>{1}, false, flat_indices);
             return;
         }
-        const bool batch_cast_argmax = [] {
+        static const bool batch_cast_argmax = [] {
             const char* value = std::getenv("INFINILM_BATCH_CAST_ARGMAX");
             return value != nullptr && value[0] == '1';
         }();

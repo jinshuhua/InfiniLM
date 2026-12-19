@@ -15,24 +15,17 @@
 #include <type_traits>
 #include "base/causal_conv1d.h"
 
-namespace infinilm::runtime {
+namespace infinilm::models::mamba {
 
-// Opt-in switch for the Ascend 910C adaptation.  When unset (the default) the
-// model keeps upstream layout/activation/owner-epoch behavior, so other
-// accelerators and other Ascend series are not affected.
+namespace {
 inline bool ascend_910c_enabled() {
     static const bool enabled = []() {
         const char *value = std::getenv("INFINILM_ASCEND_910C");
-        return value != nullptr && std::string(value) == "1";
+        return value != nullptr && std::strcmp(value, "1") == 0;
     }();
     return enabled;
 }
 
-}  // namespace infinilm::runtime
-
-namespace infinilm::models::mamba {
-
-namespace {
 template <class Owner>
 void safe_metadata_d2h(Owner &owner, void *dst, const void *src, size_t bytes) {
     try {
@@ -90,7 +83,7 @@ void validate_pools(infinilm::runtime::Runtime &runtime,
     for (size_t i = 0; i < layers; ++i) {
         const auto &conv = context.kv_cache_vec[2 * i];
         const auto &scan = context.kv_cache_vec[2 * i + 1];
-        const bool channels_last = infinilm::runtime::ascend_910c_enabled() &&
+        const bool channels_last = ascend_910c_enabled() &&
             runtime.device().type() == infinilm::runtime::Device::Type::kAscend;
         if (!conv || !scan) {
             throw std::invalid_argument("Mamba paired state pools have incompatible layout/device/dtype");
@@ -280,13 +273,14 @@ MambaMixer::MambaMixer(infinilm::runtime::Runtime &runtime,
 
 infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &hidden_states,
                                               const global_state::ForwardContext &forward_context,
-                                              const state_routing::Plan *route) const {
+                                              const state_routing::Plan *route,
+                                              size_t state_base) const {
     if (!forward_context.runtime) {
         throw std::runtime_error("Mamba: explicit forward requires a Runtime");
     }
     auto &runtime = *forward_context.runtime;
     runtime.assertOwnerThread();
-    const bool channels_last = infinilm::runtime::ascend_910c_enabled() &&
+    const bool channels_last = ascend_910c_enabled() &&
         runtime.device().type() == infinilm::runtime::Device::Type::kAscend;
     if (route && runtime.isGraphRecording()) {
         throw std::invalid_argument("Mamba indexed routing requires eager execution");
@@ -333,11 +327,14 @@ infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &h
         });
     } else {
         const auto requests = hidden_states->size(0);
-        if (!conv_pool || !ssm_pool || conv_pool->size(0) < requests || ssm_pool->size(0) < requests) {
+        if (!conv_pool || !ssm_pool ||
+            state_base > conv_pool->size(0) || state_base > ssm_pool->size(0) ||
+            conv_pool->size(0) - state_base < requests ||
+            ssm_pool->size(0) - state_base < requests) {
             throw std::invalid_argument("Mamba prefix state pool too small");
         }
-        conv_state = conv_pool->narrow({{0, 0, requests}});
-        ssm_state = ssm_pool->narrow({{0, 0, requests}});
+        conv_state = conv_pool->narrow({{0, state_base, requests}});
+        ssm_state = ssm_pool->narrow({{0, state_base, requests}});
     }
 
     auto conv_out = infinilm::runtime::Tensor::empty(runtime, x->shape(), x->dtype());
@@ -424,7 +421,8 @@ MambaBlock::MambaBlock(infinilm::runtime::Runtime &runtime,
 
 infinilm::runtime::Tensor MambaBlock::forward(const infinilm::runtime::Tensor &hidden_states,
                                               const global_state::ForwardContext &forward_context,
-                                              const state_routing::Plan *route) const {
+                                              const state_routing::Plan *route,
+                                              size_t state_base) const {
     if (!forward_context.runtime) {
         throw std::runtime_error("Mamba: explicit forward requires a Runtime");
     }
@@ -432,7 +430,7 @@ infinilm::runtime::Tensor MambaBlock::forward(const infinilm::runtime::Tensor &h
     runtime.assertOwnerThread();
     auto residual = hidden_states;
     auto x = norm_->forward(runtime, hidden_states);
-    x = mixer_->forward(x, forward_context, route);
+    x = mixer_->forward(x, forward_context, route, state_base);
     auto ops_output = infinilm::runtime::Tensor::empty(runtime, x->shape(), x->dtype());
     infinilm::execution::submit<infini::ops::Add>(
         runtime, infini::ops::Add::DefaultConfig(runtime.device().type()), x, residual, ops_output);
@@ -448,8 +446,9 @@ infinilm::runtime::Tensor MambaBlock::norm_forward(infinilm::runtime::Runtime &r
 infinilm::runtime::Tensor MambaBlock::mixer_forward(infinilm::runtime::Runtime &runtime,
                                                     const infinilm::runtime::Tensor &normed,
                                                     const global_state::ForwardContext &forward_context,
-                                                    const state_routing::Plan *route) const {
-    return mixer_->forward(normed, forward_context, route);
+                                                    const state_routing::Plan *route,
+                                                    size_t state_base) const {
+    return mixer_->forward(normed, forward_context, route, state_base);
 }
 
 void MambaBlock::add_norm_inplace(infinilm::runtime::Runtime &runtime,
@@ -499,7 +498,7 @@ infinilm::runtime::Tensor MambaModel::forward(const infinilm::InfinilmModel::Inp
     }
     auto &runtime = *forward_context.runtime;
     runtime.assertOwnerThread();
-    const bool channels_last = infinilm::runtime::ascend_910c_enabled() &&
+    const bool channels_last = ascend_910c_enabled() &&
         runtime.device().type() == infinilm::runtime::Device::Type::kAscend;
     auto input_ids = input.input_ids.value();
     if (input_ids->shape().size() == 1) {
@@ -525,8 +524,12 @@ infinilm::runtime::Tensor MambaModel::forward(const infinilm::InfinilmModel::Inp
                                         read_metadata(runtime, metadata.final_state_indices));
     }
     const auto requests = plan ? plan->requests : input_ids->size(0);
-    if (!forward_context.kv_cache_vec.empty() && requests > forward_context.kv_cache_vec[0]->size(0)) {
-        throw std::invalid_argument("Mamba prefix state pool too small");
+    const size_t state_base = plan && plan->direct ? plan->base : 0;
+    if (!forward_context.kv_cache_vec.empty()) {
+        const auto pool_size = forward_context.kv_cache_vec[0]->size(0);
+        if (requests > pool_size || state_base > pool_size || pool_size - state_base < requests) {
+            throw std::invalid_argument("Mamba prefix state pool too small");
+        }
     }
     auto hidden_states = embeddings_->forward(runtime, input_ids);
     if (plan && plan->reshape_packed) {
@@ -535,7 +538,7 @@ infinilm::runtime::Tensor MambaModel::forward(const infinilm::InfinilmModel::Inp
     const auto *route = plan && plan->indexed ? &*plan : nullptr;
     if (!channels_last) {
         for (const auto &layer : layers_) {
-            hidden_states = layer->forward(hidden_states, forward_context, route);
+            hidden_states = layer->forward(hidden_states, forward_context, route, state_base);
         }
         hidden_states = norm_f_->forward(runtime, hidden_states);
     } else if (layers_.empty()) {
@@ -547,7 +550,7 @@ infinilm::runtime::Tensor MambaModel::forward(const infinilm::InfinilmModel::Inp
         auto residual = hidden_states;
         auto normed = layers_.front()->norm_forward(runtime, residual);
         for (size_t i = 0; i < layers_.size(); ++i) {
-            auto mx = layers_[i]->mixer_forward(runtime, normed, forward_context, route);
+            auto mx = layers_[i]->mixer_forward(runtime, normed, forward_context, route, state_base);
             if (i + 1 < layers_.size()) {
                 // residual += mx; mx = norm_{i+1}(residual)
                 layers_[i + 1]->add_norm_inplace(runtime, mx, residual);
@@ -616,7 +619,7 @@ void MambaForCausalLM::reset_cache(
     }
     auto &runtime = *forward_context.runtime;
     cache::validate_cache_runtime(runtime, rank_info);
-    const bool channels_last = infinilm::runtime::ascend_910c_enabled() &&
+    const bool channels_last = ascend_910c_enabled() &&
         runtime.device().type() == infinilm::runtime::Device::Type::kAscend;
     cache_config_ = cache_config->unique_copy();
     auto &cache_vec = forward_context.kv_cache_vec;

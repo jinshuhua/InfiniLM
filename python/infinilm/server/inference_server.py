@@ -343,10 +343,8 @@ class InferenceServer:
                     return response
                 return JSONResponse(content=response)
 
-        # OpenAI-compatible text completions (no chat template). Needed for
-        # models without a chat template (mamba-1.4b) so that
-        # `vllm bench --backend openai --endpoint /v1/completions` can be used
-        # identically against InfiniLM and vllm-ascend. (适配记录.md §28.2)
+        # OpenAI-compatible text completions (no chat template) for models such
+        # as mamba-1.4b and for clients that call /v1/completions directly.
         @app.post("/completions")
         @app.post("/v1/completions")
         async def completions(request: Request):

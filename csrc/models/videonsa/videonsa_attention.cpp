@@ -29,7 +29,6 @@
 #include <stdexcept>
 #include <utility>
 #include <vector>
-#include "base/internal_softmax.h"
 #include "base/causal_softmax.h"
 #include "base/mrope.h"
 #include "base/rotary_embedding.h"
@@ -45,6 +44,13 @@
 #include "base/take.h"
 
 namespace infinilm::models::videonsa {
+
+void log_decode_branch_once(const char *branch, size_t seq_len) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        std::fprintf(stderr, "[VNSA] branch=decode(%s) seq=%zu\n", branch, seq_len);
+    }
+}
 
 // Official VideoNSA prefill NSA (vision queries):
 //   compress: mean-pool KV + block attention + top-k block indices
@@ -83,16 +89,8 @@ infinilm::runtime::Tensor nsa_prefill_vision_batch(infinilm::runtime::Runtime &r
                                                    size_t head_dim,
                                                    int64_t block_size,
                                                    int64_t window_size,
-                                                   float scale);
-
-// Called by the model after a recoverable failure; all later calls throw so
-// the caller can keep using the dense path for the rest of the process.
-void nsa_aclnn_disable();
-
-// Clears only a budget-exhaustion disable (not a real operator failure) and
-// resets the per-process call counter.  Called at a request boundary when
-// VIDEONSA_ACLNN_RESET_BUDGET_PER_REQUEST=1.
-void nsa_aclnn_reset_budget();
+                                                   float scale,
+                                                   global_state::ForwardContext &forward_context);
 
 // Debug helper: dump a tensor as row-major float32 into `dir/name.f32`.
 void nsa_dump_tensor_f32(infinilm::runtime::Runtime &runtime,
@@ -753,7 +751,7 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
     // Faithful NSA in the *flash* decode path: dense via paged
     // FlashAttnWithKvcache plus the zero-query residual over the vision-only
     // cache. Kept separate from nsa_faithful so the capture-safe dense decode
-    // can stay the default. (适配记录.md §25)
+    // can stay the default.
     const char *flash_residual_env = std::getenv("VIDEONSA_FLASH_RESIDUAL");
     const bool flash_residual = flash_residual_env && std::string(flash_residual_env) != "0"
                                 && std::string(flash_residual_env) != "";
@@ -767,16 +765,11 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
     // official prefill compression mask.
     const bool prefill_nsa = prefill_nsa_env && std::string(prefill_nsa_env) != "0"
                              && std::string(prefill_nsa_env) != "";
-    // Collapsed to the single official device NSA path; the legacy paged
-    // prefill_fallback implementation is no longer selectable.
-    const bool prefill_fallback = false;
-    const bool aclnn_prefill = prefill_nsa && !prefill_fallback;
-    const char *prefill_impl_env = std::getenv("VIDEONSA_PREFILL_IMPL");
-    const bool device_prefill = prefill_impl_env != nullptr
-                             && std::string(prefill_impl_env) == "device";
-    // The ACLNN prefill is self-contained (it consumes q/k/v directly), so it
-    // does not need the old vision-only / compressed paged caches.
-    const bool vis_nsa = nsa_faithful || flash_residual || (prefill_nsa && prefill_fallback);
+    // The official ACLNN prefill is self-contained (it consumes q/k/v
+    // directly), so it does not need the old vision-only / compressed paged
+    // caches.
+    const bool aclnn_prefill = prefill_nsa;
+    const bool vis_nsa = nsa_faithful || flash_residual;
     // Decode does not consume the vision/text masks unless one of the
     // explicit NSA-residual decode experiments is enabled.  Building and
     // uploading them per layer per token is pure overhead in the default
@@ -916,27 +909,21 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
         const bool mode_log = mode_log_env != nullptr && std::string(mode_log_env) != "0";
         if (mode_log && prefill_nsa && has_visual_ranges && layer_idx_ == 0) {
             const bool nsa_shape = (batch_size == 1
-                                    && (device_prefill || seq_len <= aclnn_max_seq
+                                    && (seq_len <= aclnn_max_seq
                                         || segment_candidate));
             const size_t num_req = (attn_metadata.input_offsets.has_value()
                                     && attn_metadata.input_offsets.value()->numel() > 0)
                 ? static_cast<size_t>(attn_metadata.input_offsets.value()->numel() - 1)
                 : 0;
-            const char *mode = device_prefill
-                ? "nsa_device"
-                : (nsa_shape ? (seq_len <= aclnn_max_seq ? "nsa" : "nsa_seg")
-                             : (batch_size != 1 ? "dense_batch" : "dense_long"));
+            const char *mode = nsa_shape
+                ? (seq_len <= aclnn_max_seq ? "nsa" : "nsa_seg")
+                : (batch_size != 1 ? "dense_batch" : "dense_long");
             std::fprintf(stderr, "[VNSA] prefill_mode=%s branch=%s seq=%zu batch=%zu reqs=%zu\n",
                          mode, all_vision_prefill ? "all_vision(pure_nsa)" : "mixed(nsa+dense)",
                          seq_len, batch_size, num_req);
         }
-        const char *reset_budget_env = std::getenv("VIDEONSA_ACLNN_RESET_BUDGET_PER_REQUEST");
-        if (layer_idx_ == 0 && reset_budget_env != nullptr
-            && std::string(reset_budget_env) == "1") {
-            nsa_aclnn_reset_budget();
-        }
         if (prefill_nsa && has_visual_ranges && batch_size == 1
-            && (device_prefill || seq_len <= aclnn_max_seq || segment_candidate)) {
+            && (seq_len <= aclnn_max_seq || segment_candidate)) {
             // Official mixed prefill: NSA(vision q, vision-only cache) +
             // dense(text q).  Text queries have q=0 in the NSA branch and
             // gates sigmoid(0)=0.5, so they also get the official residual.
@@ -966,15 +953,9 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
             // g_proj_2 follows PyTorch's `[..., head, 3]` layout (official
             // code views `[B,N,H,3]`).  Convert to `[1,N,3,H]` for the
             // existing head slicing / gate-major ACLNN interface.
-            if (std::getenv("VIDEONSA_GATE_GATE_MAJOR")) {
-                // A/B: checkpoint rows ordered [g0 heads..., g1 heads..., ...]
-                gates = gates->view({1, (infinilm::runtime::Size)seq_len, 3,
-                                     total_num_attention_heads_});
-            } else {
-                gates = gates->view({1, (infinilm::runtime::Size)seq_len,
-                                     total_num_attention_heads_, 3});
-                gates = gates->permute({0, 1, 3, 2});
-            }
+            gates = gates->view({1, (infinilm::runtime::Size)seq_len,
+                                 total_num_attention_heads_, 3});
+            gates = gates->permute({0, 1, 3, 2});
             gates = local_head_gates(gates, 3, total_num_attention_heads_, num_attention_heads_, tp_rank_);
             // mask gates to vision tokens before sigmoid (text -> 0 -> 0.5)
             auto gmask = vis_mask_b->view({1, (infinilm::runtime::Size)seq_len, 1, 1});
@@ -985,14 +966,6 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
             infinilm::execution::submit<infini::ops::Sigmoid>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
                 infini::ops::Sigmoid::DefaultConfig(runtime.device().type()), gm, gs);
             auto gates_sig = gs->view({(infinilm::runtime::Size)seq_len, 3, num_attention_heads_});
-            if (std::getenv("VIDEONSA_ACLNN_NO_TEXT_RESIDUAL")) {
-                auto gtxt = infinilm::runtime::Tensor::empty(runtime, gates_sig->shape(), gates_sig->dtype());
-                infinilm::execution::submit<infini::ops::Mul>(
-                    runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-                    infini::ops::Mul::DefaultConfig(runtime.device().type()),
-                    gates_sig, txt_mask_b, gtxt);
-                gates_sig = gtxt;
-            }
 
             if (const char *dd = std::getenv("VIDEONSA_LAYER0_DUMP_DIR")) {
                 static std::atomic<int> dump_count{0};
@@ -1012,7 +985,6 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
             const char *segment_env = std::getenv("VIDEONSA_PREFILL_SEGMENT");
             bool segment_prefill = segment_env != nullptr
                                 && std::string(segment_env) == "1"
-                                && !prefill_fallback
                                 && attn_metadata.input_offsets.has_value()
                                 && attn_metadata.input_offsets.value()->numel() >= 2;
             std::vector<int32_t> req_offsets;
@@ -1116,7 +1088,8 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
                             auto nsa_b = nsa_prefill_vision_batch(
                                 runtime, q_vis, k_vis, v_vis, gates_sig, seg_lens,
                                 num_attention_heads_, num_key_value_heads_, head_dim_,
-                                kNsaBlockSize, /*window_size=*/256, static_cast<float>(scale));
+                                kNsaBlockSize, /*window_size=*/256, static_cast<float>(scale),
+                                forward_context);
                             auto dense_b = grouped_dense_attention(
                                 runtime, q_text, k_reshaped, v_reshaped,
                                 num_attention_heads_, num_key_value_heads_, head_dim_, scale,
@@ -1130,42 +1103,6 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
                             auto sum3 = sum_b->view(
                                 {1, (infinilm::runtime::Size)seq_len,
                                  (infinilm::runtime::Size)(num_attention_heads_ * head_dim_)});
-                            if (std::getenv("VIDEONSA_BATCH_PARITY") && layer_idx_ == 0
-                                && req_offsets.size() > 1) {
-                                const size_t L0 = static_cast<size_t>(req_offsets[1]);
-                                auto d0 = dense_b->narrow({{0, 0, L0}});
-                                auto ref = grouped_dense_attention(
-                                    runtime, q_text->narrow({{0, 0, L0}}),
-                                    k_reshaped->narrow({{0, 0, L0}}),
-                                    v_reshaped->narrow({{0, 0, L0}}),
-                                    num_attention_heads_, num_key_value_heads_, head_dim_,
-                                    scale, /*causal=*/true);
-                                runtime.syncStream();
-                                std::vector<std::uint8_t> rb(ref->nbytes()), gb(d0->nbytes());
-                                runtime.memcpyD2H(rb.data(), ref->data(), rb.size());
-                                runtime.memcpyD2H(gb.data(), d0->data(), gb.size());
-                                double maxd = 0.0, sum = 0.0, rmax = 0.0;
-                                auto bf = [](const std::uint8_t *p) {
-                                    const std::uint16_t h = static_cast<std::uint16_t>(p[0])
-                                                          | (static_cast<std::uint16_t>(p[1]) << 8);
-                                    const std::uint32_t u = static_cast<std::uint32_t>(h) << 16;
-                                    float f;
-                                    std::memcpy(&f, &u, 4);
-                                    return f;
-                                };
-                                const size_t n = rb.size() / 2;
-                                for (size_t i = 0; i < n; ++i) {
-                                    const float a = bf(&rb[i * 2]);
-                                    const float b = bf(&gb[i * 2]);
-                                    maxd = std::max(maxd, static_cast<double>(std::fabs(a - b)));
-                                    sum += std::fabs(a - b);
-                                    rmax = std::max(rmax, static_cast<double>(std::fabs(a)));
-                                }
-                                std::fprintf(stderr,
-                                             "[PARITY] dense L=%zu maxdiff=%.5f meandiff=%.6f ref_absmax=%.3f\n",
-                                             L0, maxd, sum / static_cast<double>(n), rmax);
-                                std::fflush(stderr);
-                            }
                             return o_proj_->forward(runtime, sum3);
                         } catch (const std::exception &e) {
                             std::fprintf(stderr,
@@ -1261,8 +1198,6 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
                     return o_proj_->forward(runtime, attn_output);
                 } catch (const std::exception &e) {
                     // Recoverable: fall back to dense for this call only.
-                    // Do not disable ACLNN globally; the next request/layer
-                    // retries under VIDEONSA_ACLNN_RESET_BUDGET_PER_REQUEST.
                     std::fprintf(stderr,
                                  "[VNSA] segmented prefill failed: %s; dense fallback (retry next request)\n",
                                  e.what());
@@ -1275,7 +1210,7 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
                     return o_proj_->forward(runtime, attn_output);
                 }
             }
-            if (!device_prefill && seq_len > aclnn_max_seq) {
+            if (seq_len > aclnn_max_seq) {
                 // Segmentation was requested but not usable for every request
                 // (e.g. one prompt exceeds ACLNN_MAX_SEQ).  Keep the previous
                 // dense behaviour instead of feeding the whole packed T to
@@ -1289,39 +1224,7 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
                 return o_proj_->forward(runtime, attn_output);
             }
             infinilm::runtime::Tensor nsa_t;
-            if (prefill_fallback) {
-                auto q_vis = infinilm::runtime::Tensor::empty(runtime, q_reshaped->shape(), q_reshaped->dtype());
-                infinilm::execution::submit<infini::ops::Mul>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-                    infini::ops::Mul::DefaultConfig(runtime.device().type()), q_reshaped, vis_mask_b, q_vis);
 
-                const auto &bt = attn_metadata.block_tables.value();
-                const size_t width = static_cast<size_t>(bt->size(1));
-                std::vector<int32_t> row(width);
-                runtime.memcpyD2H(row.data(), bt->data(), width * sizeof(int32_t));
-                std::vector<int32_t> rep(static_cast<size_t>(seq_len) * width);
-                for (size_t t = 0; t < seq_len; ++t) std::memcpy(&rep[t * width], row.data(), width * sizeof(int32_t));
-                std::vector<int32_t> kvl(seq_len);
-                for (size_t t = 0; t < seq_len; ++t) kvl[t] = static_cast<int32_t>(t + 1);
-                auto btT = infinilm::runtime::Tensor::empty(runtime,
-                    {(infinilm::runtime::Size)seq_len, (infinilm::runtime::Size)width}, infinilm::runtime::DataType::kInt32);
-                auto kvT = infinilm::runtime::Tensor::empty(runtime,
-                    {(infinilm::runtime::Size)seq_len}, infinilm::runtime::DataType::kInt32);
-                runtime.memcpyH2D(btT->data(), rep.data(), rep.size() * sizeof(int32_t), false);
-                runtime.memcpyH2D(kvT->data(), kvl.data(), kvl.size() * sizeof(int32_t), false);
-
-                nsa_t = infinilm::runtime::Tensor::empty(runtime,
-                    {(infinilm::runtime::Size)seq_len, num_attention_heads_, head_dim_}, q_reshaped->dtype());
-                infinilm::execution::submit<infini::ops::NsaPagedAttention>(
-                    runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-                    infini::ops::NsaPagedAttention::DefaultConfig(runtime.device().type()),
-                    nsa_t, q_vis, nsa_k_cmp_cache_.value(), nsa_v_cmp_cache_.value(),
-                    nsa_vis_k_cache_.value()->permute({0, 2, 1, 3}),
-                    nsa_vis_v_cache_.value()->permute({0, 2, 1, 3}),
-                    btT, kvT, gates_sig, static_cast<double>(scale),
-                    static_cast<int64_t>(kNsaBlockSize), /*window_size=*/256,
-                    static_cast<int64_t>(kNsaSelectBlocks));
-
-            } else {
                 auto q_vis = infinilm::runtime::Tensor::empty(runtime, q_reshaped->shape(), q_reshaped->dtype());
                 infinilm::execution::submit<infini::ops::Mul>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
                     infini::ops::Mul::DefaultConfig(runtime.device().type()), q_reshaped, vis_mask_b, q_vis);
@@ -1341,7 +1244,7 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
                     std::fprintf(stderr, "[VNSA] aclnn prefill failed: %s (no dense fallback)\n", e.what());
                     throw;
                 }
-            }
+
             const bool aclnn_dbg = std::getenv("VIDEONSA_ACLNN_DBG") != nullptr;
             infinilm::runtime::Tensor sum;
             if (all_vision_prefill) {
@@ -1494,12 +1397,8 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
     // materialize) -> also the capture-safe path needed for paged graph.
     const bool flash_env = std::getenv("VIDEONSA_DECODE") &&
         std::string(std::getenv("VIDEONSA_DECODE")) == "flash";
-    if (is_decode && layer_idx_ == 0) {
-        static bool decode_logged = false;
-        if (!decode_logged) { decode_logged = true;
-            std::fprintf(stderr, "[VNSA] branch=decode(dense_flash) seq=%zu\n", seq_len); }
-    }
     if (is_decode && (flash_env || runtime.isGraphRecording())) {
+        log_decode_branch_once("dense_flash", seq_len);
         const int64_t batch = static_cast<int64_t>(seq_len);
         auto q4 = q_reshaped->contiguous(runtime)->view(
             {(infinilm::runtime::Size)batch, 1, num_attention_heads_, head_dim_});
@@ -1580,6 +1479,7 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
     const bool varlen_paged_env = is_decode && std::getenv("VIDEONSA_DECODE") &&
         std::string(std::getenv("VIDEONSA_DECODE")) == "varlen_paged";
     if (varlen_paged_env) {
+        log_decode_branch_once("dense_varlen_paged", seq_len);
         if (!attn_metadata.block_tables.has_value()) {
             throw std::runtime_error("varlen_paged decode requires block_tables");
         }
@@ -1650,6 +1550,12 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
     if (is_decode && std::getenv("VIDEONSA_DECODE") &&
         (std::string(std::getenv("VIDEONSA_DECODE")) == "materialize"
          || std::string(std::getenv("VIDEONSA_DECODE")) == "nsa_faithful")) {
+        const char *decode_mode = std::getenv("VIDEONSA_DECODE");
+        log_decode_branch_once(
+            decode_mode && std::string(decode_mode) == "nsa_faithful"
+                ? "nsa_faithful"
+                : "dense_materialize",
+            seq_len);
         const int64_t batch = static_cast<int64_t>(seq_len);
         const size_t page = static_cast<size_t>(k_cache_layer->size(1));
         std::vector<int32_t> tot_h, bt_h;
@@ -1793,6 +1699,7 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
         auto attn_output = outv->view({1, (infinilm::runtime::Size)batch, num_attention_heads_ * head_dim_});
         return o_proj_->forward(runtime, attn_output);
     }
+    log_decode_branch_once("nsa_decode", seq_len);
     // Gates: [num_seqs, 3, local_heads]
     auto gate_hidden = g_proj_1_->forward(runtime, hidden_states_mutable);
     {

@@ -112,6 +112,17 @@ struct MambaMetadata {
     std::optional<infinilm::runtime::Tensor> final_state_indices;
 };
 
+// Per-forward cache for the short all-vision NSA prefill path.  Keeping the
+// tensors on ForwardContext scopes their lifetime to the worker Runtime that
+// owns the forward instead of a process-global cache.
+struct VideoNSABatchCache {
+    std::vector<int32_t> lens;
+    size_t T{0};
+    size_t C{0};
+    std::optional<infinilm::runtime::Tensor> avg;
+    std::optional<infinilm::runtime::Tensor> mask;
+};
+
 struct ForwardContext {
     infinilm::runtime::Runtime &require_runtime() const {
         if (!runtime) {
@@ -140,6 +151,7 @@ struct ForwardContext {
     std::optional<infinilm::runtime::Tensor> videonsa_cu_k;
     int64_t videonsa_maxk{0};
     std::optional<infinilm::runtime::Tensor> videonsa_gather_idx;
+    VideoNSABatchCache videonsa_batch_cache;
 };
 
 } // namespace infinilm::global_state

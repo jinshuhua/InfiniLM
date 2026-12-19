@@ -159,9 +159,20 @@ InferEngine::InferEngine(
     if (kv_cache_dtype.has_value()) {
         this->model_config_->set_kv_quant_scheme(kv_cache_dtype.value());
     }
-    // VideoNSA runs on the standard paged KV cache in this implementation;
-    // its NSA prefill is handled in videonsa_attention/nsa_aclnn.  The legacy
-    // managed NSA owner-epoch pool route is intentionally not activated.
+    // NSA owner-epoch slices are text-only.  Keep the upstream owner path for
+    // text-only VideoNSA models, but bypass it for multimodal checkpoints.
+    const auto &nsa_config = model_config_->get_config_json();
+    auto has_non_null = [&](const char *key) {
+        auto it = nsa_config.find(key);
+        return it != nsa_config.end() && !it->is_null();
+    };
+    const bool nsa_owner_epoch_enabled = !(has_non_null("image_token_id")
+        || has_non_null("video_token_id") || has_non_null("vision_config"));
+    if (model_config_->get<std::string>("model_type") == "videonsa"
+        && nsa_owner_epoch_enabled
+        && dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config_.get()) != nullptr) {
+        nsa_pool_epoch_ = issue_nsa_pool_epoch();
+    }
     // Create one RankWorker per rank
     int local_tp_size = communication_group_.tp_size();
     barrier_ = std::make_unique<RankBarrier>((size_t)local_tp_size);

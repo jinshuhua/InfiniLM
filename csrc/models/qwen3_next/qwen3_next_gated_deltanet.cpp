@@ -8,29 +8,12 @@
 #include "runtime/utils.hpp"
 
 #include <array>
-#include <cstdlib>
 #include <cstdint>
 #include <exception>
 #include <limits>
 #include <optional>
 #include <stdexcept>
-#include <string>
 #include <vector>
-
-namespace infinilm::runtime {
-
-// Opt-in switch for the Ascend 910C adaptation.  When unset (the default) the
-// model keeps upstream layout/activation/owner-epoch behavior, so other
-// accelerators and other Ascend series are not affected.
-inline bool ascend_910c_enabled() {
-    static const bool enabled = []() {
-        const char *value = std::getenv("INFINILM_ASCEND_910C");
-        return value != nullptr && std::string(value) == "1";
-    }();
-    return enabled;
-}
-
-}  // namespace infinilm::runtime
 
 namespace infinilm::models::qwen3_next {
 
@@ -203,11 +186,6 @@ infinilm::runtime::Tensor Qwen3NextCausalConv1D::forward(const infinilm::runtime
         std::optional<infinilm::runtime::Tensor>{conv_offsets}, std::optional<infinilm::runtime::Tensor>{conv_initial},
         std::optional<infinilm::runtime::Tensor>{conv_final}, conv_out, no_conv_tensor);
     INFINILM_TRACE_OP(CausalConv1d, conv_out);
-    if (infinilm::runtime::ascend_910c_enabled() &&
-        runtime.device().type() == infinilm::runtime::Device::Type::kAscend) {
-        // The 910C InfiniOps implementation fuses SiLU into CausalConv1d.
-        return conv_out;
-    }
     auto conv_qkv = infinilm::runtime::Tensor::empty(runtime, conv_out->shape(), conv_out->dtype());
     infinilm::execution::submit<infini::ops::Silu>(
         runtime, infini::ops::Silu::DefaultConfig(runtime.device().type()), conv_out, conv_qkv);
