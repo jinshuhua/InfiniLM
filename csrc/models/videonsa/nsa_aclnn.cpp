@@ -16,7 +16,9 @@
 #include "../../execution/submit.hpp"
 #include "../../execution/tensor_expressions.hpp"
 #include "../../global_state/forward_context.hpp"
+#include "videonsa_attention.hpp"
 #include <base/nsa_selected_attention.h>
+#include <base/argsort.h>
 #include <base/softmax.h>
 #include <infini/ops.h>
 
@@ -188,6 +190,107 @@ void fill_zero(Runtime &runtime, const Tensor &tensor) {
         runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
         infini::ops::Fill::DefaultConfig(runtime.device().type()),
         tensor, static_cast<double>(0.0), tensor);
+}
+
+size_t nsa_group_size(size_t num_heads, size_t num_kv_heads) {
+    if (num_kv_heads == 0 || num_heads % num_kv_heads != 0) {
+        throw std::runtime_error("nsa: invalid query/KV head counts");
+    }
+    return num_heads / num_kv_heads;
+}
+
+// Full-token NSA fix: pad each KV group from `group` query heads to the 16
+// slots of the official 64-head kernel.  The two copies stay inside the same
+// KV group and the two unused slots are zero.  Default keeps the literal
+// global official layout cat([q, q, zeros(8)]).
+Tensor pad_nsa_query_heads(Runtime &runtime, const Tensor &q, size_t num_heads,
+                           size_t num_kv_heads) {
+    const size_t T = q->size(0);
+    const size_t D = q->size(2);
+    const size_t group = nsa_group_size(num_heads, num_kv_heads);
+    if (!nsa_accuracy_fix_enabled()) {
+        auto zeros = Tensor::empty(runtime, {T, 64 - 2 * num_heads, D}, q->dtype());
+        fill_zero(runtime, zeros);
+        return infinilm::execution::cat_alloc(runtime, {q, q, zeros}, 1);
+    }
+    const size_t zero_heads = 16 - 2 * group;
+    if (zero_heads < 0 || num_kv_heads * 16 != 64) {
+        throw std::runtime_error("nsa: unsupported fix head layout");
+    }
+    std::vector<Tensor> parts;
+    parts.reserve(num_kv_heads * 3);
+    for (size_t g = 0; g < num_kv_heads; ++g) {
+        auto qg = q->narrow({{1, g * group, group}});
+        auto zeros = Tensor::empty(runtime, {T, zero_heads, D}, q->dtype());
+        fill_zero(runtime, zeros);
+        parts.push_back(qg);
+        parts.push_back(qg);
+        parts.push_back(zeros);
+    }
+    return infinilm::execution::cat_alloc(runtime, parts, 1);
+}
+
+Tensor pad_nsa_gates(Runtime &runtime, const Tensor &gates, size_t num_heads,
+                     size_t num_kv_heads) {
+    const size_t T = gates->size(0);
+    const size_t group = nsa_group_size(num_heads, num_kv_heads);
+    if (!nsa_accuracy_fix_enabled()) {
+        auto zeros = Tensor::empty(runtime, {T, 3, 64 - 2 * num_heads}, gates->dtype());
+        fill_zero(runtime, zeros);
+        return infinilm::execution::cat_alloc(runtime, {gates, gates, zeros}, 2);
+    }
+    const size_t zero_heads = 16 - 2 * group;
+    if (zero_heads < 0 || num_kv_heads * 16 != 64) {
+        throw std::runtime_error("nsa: unsupported fix gate layout");
+    }
+    std::vector<Tensor> parts;
+    parts.reserve(num_kv_heads * 3);
+    for (size_t g = 0; g < num_kv_heads; ++g) {
+        auto gg = gates->narrow({{2, g * group, group}});
+        auto zeros = Tensor::empty(runtime, {T, 3, zero_heads}, gates->dtype());
+        fill_zero(runtime, zeros);
+        parts.push_back(gg);
+        parts.push_back(gg);
+        parts.push_back(zeros);
+    }
+    return infinilm::execution::cat_alloc(runtime, parts, 2);
+}
+
+Tensor average_nsa_paired_heads(Runtime &runtime, const Tensor &x64,
+                                size_t num_heads, size_t num_kv_heads) {
+    const size_t T = x64->size(0);
+    const size_t D = x64->size(2);
+    auto half = Tensor::empty(runtime, {1}, x64->dtype());
+    infinilm::execution::submit<infini::ops::Fill>(
+        runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
+        infini::ops::Fill::DefaultConfig(runtime.device().type()), half, 0.5, half);
+    auto combine = [&](const Tensor &a, const Tensor &b, size_t out_heads) {
+        auto sum = Tensor::empty(runtime, {T, out_heads, D}, x64->dtype());
+        infinilm::execution::submit<infini::ops::Add>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::Add::DefaultConfig(runtime.device().type()), a, b, sum);
+        auto out = Tensor::empty(runtime, {T, out_heads, D}, x64->dtype());
+        infinilm::execution::submit<infini::ops::Mul>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::Mul::DefaultConfig(runtime.device().type()), sum, half, out);
+        return out;
+    };
+    if (!nsa_accuracy_fix_enabled()) {
+        return combine(x64->narrow({{1, 0, num_heads}}),
+                       x64->narrow({{1, num_heads, num_heads}}), num_heads);
+    }
+    const size_t group = nsa_group_size(num_heads, num_kv_heads);
+    if (group * num_kv_heads != num_heads || num_kv_heads * 16 != 64) {
+        throw std::runtime_error("nsa: unsupported fix output layout");
+    }
+    std::vector<Tensor> parts;
+    parts.reserve(num_kv_heads);
+    for (size_t g = 0; g < num_kv_heads; ++g) {
+        auto first = x64->narrow({{1, g * 16, group}});
+        auto second = x64->narrow({{1, g * 16 + group, group}});
+        parts.push_back(combine(first, second, group));
+    }
+    return infinilm::execution::cat_alloc(runtime, parts, 1);
 }
 
 
@@ -394,9 +497,7 @@ Tensor nsa_prefill_device_official(Runtime &runtime, const Tensor &q, const Tens
     auto q192 = Tensor::empty(runtime, {T, num_heads, kD}, q->dtype());
     fill_zero(runtime, q192);
     q192->narrow({{2, 0, head_dim}})->copy_from(runtime, q);
-    auto zeros8 = Tensor::empty(runtime, {T, 8, kD}, q->dtype());
-    fill_zero(runtime, zeros8);
-    auto q64 = infinilm::execution::cat_alloc(runtime, {q192, q192, zeros8}, 1);
+    auto q64 = pad_nsa_query_heads(runtime, q192, num_heads, num_kv_heads);
 
     auto k192 = Tensor::empty(runtime, {T, num_kv_heads, kD}, k->dtype());
     fill_zero(runtime, k192);
@@ -485,18 +586,47 @@ Tensor nsa_prefill_device_official(Runtime &runtime, const Tensor &q, const Tens
     auto o_cmp = infinilm::execution::cat_alloc(runtime, o_cmp_groups, 1);
     auto imp = infinilm::execution::cat_alloc(runtime, imp_groups, 1);
     auto imp2 = imp->view({T * num_kv_heads, blocks});
-    // infini::ops::Topk follows torch.topk semantics: indices are int64 (Long).
-    // aclnnNsaSelectedAttention.topkIndices expects int32, so cast after Topk.
-    auto topk_idx64 = Tensor::empty(runtime, {T * num_kv_heads, sel}, DataType::kInt64);
-    auto topk_val = Tensor::empty(runtime, {T * num_kv_heads, sel}, q->dtype());
-    infinilm::execution::submit<infini::ops::Topk>(
-        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Topk::DefaultConfig(dev), imp2, static_cast<int64_t>(sel), 1,
-        true, true, topk_val, topk_idx64);
-    auto topk_idx = Tensor::empty(runtime, {T * num_kv_heads, sel}, DataType::kInt32);
-    infinilm::execution::submit<infini::ops::Cast>(
-        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Cast::DefaultConfig(dev), topk_idx64, topk_idx);
+    Tensor topk_idx;
+    if (nsa_accuracy_fix_enabled()) {
+        if (sel >= blocks) {
+            // vLLM's all-selected short path uses arange(num_blocks), not an
+            // importance sort.  Match it so the ACLNN selection branch is
+            // dense causal (the batch path already takes its own shortcut).
+            std::vector<std::int32_t> host(std::max<size_t>(1, T * num_kv_heads * sel));
+            for (size_t row = 0; row < T * num_kv_heads; ++row) {
+                for (size_t b = 0; b < sel; ++b) {
+                    host[row * sel + b] = static_cast<std::int32_t>(b);
+                }
+            }
+            topk_idx = Tensor::empty(runtime, {T * num_kv_heads, sel}, DataType::kInt32);
+            runtime.memcpyH2D(topk_idx->data(), host.data(), host.size() * sizeof(std::int32_t), false);
+        } else {
+            // Stable descending argsort (lower block index wins ties), matching
+            // torch.argsort(..., descending=True, stable=True) in vLLM.
+            auto argsort_idx = Tensor::empty(runtime, {T * num_kv_heads, blocks}, DataType::kInt64);
+            infinilm::execution::submit<infini::ops::Argsort>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                infini::ops::Argsort::DefaultConfig(dev), imp2, static_cast<int64_t>(1),
+                true, true, argsort_idx);
+            auto topk_idx64 = argsort_idx->narrow({{1, 0, sel}});
+            topk_idx = Tensor::empty(runtime, {T * num_kv_heads, sel}, DataType::kInt32);
+            infinilm::execution::submit<infini::ops::Cast>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                infini::ops::Cast::DefaultConfig(dev), topk_idx64, topk_idx);
+        }
+    } else {
+        // Historical default: torch.topk (int64 indices), then cast for ACLNN.
+        auto topk_idx64 = Tensor::empty(runtime, {T * num_kv_heads, sel}, DataType::kInt64);
+        auto topk_val = Tensor::empty(runtime, {T * num_kv_heads, sel}, q->dtype());
+        infinilm::execution::submit<infini::ops::Topk>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::Topk::DefaultConfig(dev), imp2, static_cast<int64_t>(sel), 1,
+            true, true, topk_val, topk_idx64);
+        topk_idx = Tensor::empty(runtime, {T * num_kv_heads, sel}, DataType::kInt32);
+        infinilm::execution::submit<infini::ops::Cast>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::Cast::DefaultConfig(dev), topk_idx64, topk_idx);
+    }
     if (const char *dd2 = std::getenv("VIDEONSA_NSA_DUMP_DIR")) {
         static std::atomic<int> dump_cnt2{0};
         if (dump_cnt2.fetch_add(1) == 0) {
@@ -536,7 +666,8 @@ Tensor nsa_prefill_device_official(Runtime &runtime, const Tensor &q, const Tens
         runtime.memcpyH2D(atten_mask->data(), &one, sizeof(one), false);
     }
     const char *sparse_env = std::getenv("VIDEONSA_NSA_SPARSE_MODE");
-    const int64_t sparse_mode = sparse_env ? std::atoll(sparse_env) : 2;
+    const int64_t sparse_mode = sparse_env ? std::atoll(sparse_env)
+                                           : (nsa_accuracy_fix_enabled() ? 0 : 2);
     infinilm::execution::submit<infini::ops::NsaSelectedAttention>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::Config::Automatic(), o_slc, q64, k192_acl_src, v_acl_src,
@@ -560,14 +691,7 @@ Tensor nsa_prefill_device_official(Runtime &runtime, const Tensor &q, const Tens
         }
     }
 
-    auto gates64 = infinilm::execution::cat_alloc(
-        runtime, {gates, gates,
-                  [&]() {
-                      auto z = Tensor::empty(runtime, {T, 3, 8}, gates->dtype());
-                      fill_zero(runtime, z);
-                      return z;
-                  }()},
-        2);
+    auto gates64 = pad_nsa_gates(runtime, gates, num_heads, num_kv_heads);
     auto g0 = gates64->narrow({{1, 0, 1}})->view({T, pad_heads, 1});
     auto g1 = gates64->narrow({{1, 1, 1}})->view({T, pad_heads, 1});
     auto g2 = gates64->narrow({{1, 2, 1}})->view({T, pad_heads, 1});
@@ -591,20 +715,7 @@ Tensor nsa_prefill_device_official(Runtime &runtime, const Tensor &q, const Tens
     infinilm::execution::submit<infini::ops::Add>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::Add::DefaultConfig(dev), s01, t2, sall);
-    auto front = sall->narrow({{1, 0, num_heads}});
-    auto copied = sall->narrow({{1, num_heads, num_heads}});
-    auto pair = Tensor::empty(runtime, {T, num_heads, head_dim}, sall->dtype());
-    infinilm::execution::submit<infini::ops::Add>(
-        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Add::DefaultConfig(dev), front, copied, pair);
-    auto half = Tensor::empty(runtime, {1}, sall->dtype());
-    infinilm::execution::submit<infini::ops::Fill>(
-        runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
-        infini::ops::Fill::DefaultConfig(dev), half, 0.5, half);
-    auto out = Tensor::empty(runtime, {T, num_heads, head_dim}, sall->dtype());
-    infinilm::execution::submit<infini::ops::Mul>(
-        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Mul::DefaultConfig(dev), pair, half, out);
+    auto out = average_nsa_paired_heads(runtime, sall, num_heads, num_kv_heads);
     mark(t_gate);
     if (nsa_time) {
         std::fprintf(stderr,
@@ -744,9 +855,7 @@ Tensor nsa_prefill_vision_batch(Runtime &runtime, const Tensor &q, const Tensor 
     // q/k are used at their native head_dim: the 192-wide padding only exists
     // for the ACLNN descriptors and its extra columns are all zero, so the
     // compression scores are identical either way.
-    auto zeros8 = Tensor::empty(runtime, {T, 8, head_dim}, q->dtype());
-    fill_zero(runtime, zeros8);
-    auto q64 = infinilm::execution::cat_alloc(runtime, {q, q, zeros8}, 1);
+    auto q64 = pad_nsa_query_heads(runtime, q, num_heads, num_kv_heads);
 
     auto k2 = k->contiguous(runtime)->view({T, num_kv_heads * head_dim});
     auto v2 = v->contiguous(runtime)->view({T, num_kv_heads * head_dim});
@@ -842,28 +951,11 @@ Tensor nsa_prefill_vision_batch(Runtime &runtime, const Tensor &q, const Tensor 
     }
 
     bt_mark(bt_flash);
-    // Official head pairing: the 64-head layout duplicates the 28 real heads,
-    // and the reference averages the two copies of every branch.
-    auto half = Tensor::empty(runtime, {1}, q->dtype());
-    infinilm::execution::submit<infini::ops::Fill>(
-        runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
-        infini::ops::Fill::DefaultConfig(dev), half, 0.5, half);
-    auto pair_avg = [&](const Tensor &t64) {
-        auto f = t64->narrow({{1, 0, num_heads}});
-        auto c = t64->narrow({{1, num_heads, num_heads}});
-        auto s = Tensor::empty(runtime, {T, num_heads, head_dim}, q->dtype());
-        infinilm::execution::submit<infini::ops::Add>(
-            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            infini::ops::Add::DefaultConfig(dev), f, c, s);
-        auto o = Tensor::empty(runtime, {T, num_heads, head_dim}, q->dtype());
-        infinilm::execution::submit<infini::ops::Mul>(
-            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            infini::ops::Mul::DefaultConfig(dev), s, half, o);
-        return o;
-    };
-    auto c28 = pair_avg(o_cmp);
-    auto o_slc = pair_avg(o_slc64);
-    auto o_swa = pair_avg(o_swa64);
+    // Official head pairing: average the two copies of every real head (per
+    // KV group in accuracy-fix mode, global otherwise).
+    auto c28 = average_nsa_paired_heads(runtime, o_cmp, num_heads, num_kv_heads);
+    auto o_slc = average_nsa_paired_heads(runtime, o_slc64, num_heads, num_kv_heads);
+    auto o_swa = average_nsa_paired_heads(runtime, o_swa64, num_heads, num_kv_heads);
     auto g0 = gates->narrow({{1, 0, 1}})->view({T, num_heads, 1});
     auto g1 = gates->narrow({{1, 1, 1}})->view({T, num_heads, 1});
     auto g2 = gates->narrow({{1, 2, 1}})->view({T, num_heads, 1});

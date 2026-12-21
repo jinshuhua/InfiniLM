@@ -326,6 +326,27 @@ infinilm::runtime::Tensor grouped_dense_attention(infinilm::runtime::Runtime &ru
     return out;
 }
 
+// Accuracy-fix routing: vision rows take NSA only, text rows take dense only.
+infinilm::runtime::Tensor route_nsa_dense(
+    infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &nsa,
+    const infinilm::runtime::Tensor &dense,
+    const infinilm::runtime::Tensor &vis_mask,
+    const infinilm::runtime::Tensor &txt_mask) {
+    auto nsa_part = infinilm::runtime::Tensor::empty(runtime, nsa->shape(), nsa->dtype());
+    infinilm::execution::submit<infini::ops::Mul>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+        infini::ops::Mul::DefaultConfig(runtime.device().type()), nsa, vis_mask, nsa_part);
+    auto dense_part = infinilm::runtime::Tensor::empty(runtime, dense->shape(), dense->dtype());
+    infinilm::execution::submit<infini::ops::Mul>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+        infini::ops::Mul::DefaultConfig(runtime.device().type()), dense, txt_mask, dense_part);
+    auto out = infinilm::runtime::Tensor::empty(runtime, nsa->shape(), nsa->dtype());
+    infinilm::execution::submit<infini::ops::Add>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+        infini::ops::Add::DefaultConfig(runtime.device().type()), nsa_part, dense_part, out);
+    return out;
+}
+
 infinilm::runtime::Tensor expand_head_gate(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &gate, size_t head_dim) {
     const size_t seq_len = gate->size(1);
     const size_t num_heads = gate->size(2);
@@ -929,43 +950,72 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
             // gates sigmoid(0)=0.5, so they also get the official residual.
             // Reuse the decode kernel by treating each token position as its own
             // "sequence" with kv_lens[t]=t+1 (causal) and a replicated block table.
-            auto gate_hidden = g_proj_1_->forward(runtime, hidden_states_mutable);
-            {
-                auto ops_output = infinilm::runtime::Tensor::empty(runtime, gate_hidden->shape(), gate_hidden->dtype());
-                infinilm::execution::submit<infini::ops::Gelu>(
-                    runtime, infini::ops::Gelu::DefaultConfig(runtime.device().type()),
-                    gate_hidden, std::string{"none"}, ops_output);
-                gate_hidden = std::move(ops_output);
-            }
-            auto gates = g_proj_2_->forward(runtime, gate_hidden);
-            {
-                auto inv_temp = infinilm::runtime::Tensor::empty(runtime, {1, 1}, gates->dtype());
+            infinilm::runtime::Tensor gates_sig;
+            if (nsa_accuracy_fix_enabled()) {
+                // Fixed selector: vision rows (g_cmp, g_slc, g_swa) = (0,1,0);
+                // text rows all zero.  Skip the g_proj projection entirely.
+                auto zeros = infinilm::runtime::Tensor::empty(
+                    runtime, {1, (infinilm::runtime::Size)seq_len, 1, num_attention_heads_},
+                    q_reshaped->dtype());
                 infinilm::execution::submit<infini::ops::Fill>(
                     runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
-                    infini::ops::Fill::DefaultConfig(runtime.device().type()),
-                    inv_temp, static_cast<double>(1.0 / 0.3), inv_temp);
-                auto scaled = infinilm::runtime::Tensor::empty(runtime, gates->shape(), gates->dtype());
-                infinilm::execution::submit<infini::ops::Mul>(
+                    infini::ops::Fill::DefaultConfig(runtime.device().type()), zeros,
+                    static_cast<double>(0.0), zeros);
+                auto ones = infinilm::runtime::Tensor::empty(
+                    runtime, {1, (infinilm::runtime::Size)seq_len, 1, num_attention_heads_},
+                    q_reshaped->dtype());
+                infinilm::execution::submit<infini::ops::Fill>(
                     runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
-                    infini::ops::Mul::DefaultConfig(runtime.device().type()), gates, inv_temp, scaled);
-                gates = std::move(scaled);
+                    infini::ops::Fill::DefaultConfig(runtime.device().type()), ones,
+                    static_cast<double>(1.0), ones);
+                auto g1 = infinilm::runtime::Tensor::empty(runtime, ones->shape(), ones->dtype());
+                auto vm = vis_mask_b->view({1, (infinilm::runtime::Size)seq_len, 1, 1});
+                infinilm::execution::submit<infini::ops::Mul>(
+                    runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                    infini::ops::Mul::DefaultConfig(runtime.device().type()), ones, vm, g1);
+                auto gz0 = zeros->view({(infinilm::runtime::Size)seq_len, 1, num_attention_heads_});
+                auto gz1 = g1->view({(infinilm::runtime::Size)seq_len, 1, num_attention_heads_});
+                auto gz2 = zeros->view({(infinilm::runtime::Size)seq_len, 1, num_attention_heads_});
+                gates_sig = infinilm::execution::cat_alloc(runtime, {gz0, gz1, gz2}, 1);
+            } else {
+                auto gate_hidden = g_proj_1_->forward(runtime, hidden_states_mutable);
+                {
+                    auto ops_output = infinilm::runtime::Tensor::empty(runtime, gate_hidden->shape(), gate_hidden->dtype());
+                    infinilm::execution::submit<infini::ops::Gelu>(
+                        runtime, infini::ops::Gelu::DefaultConfig(runtime.device().type()),
+                        gate_hidden, std::string{"none"}, ops_output);
+                    gate_hidden = std::move(ops_output);
+                }
+                auto gates = g_proj_2_->forward(runtime, gate_hidden);
+                {
+                    auto inv_temp = infinilm::runtime::Tensor::empty(runtime, {1, 1}, gates->dtype());
+                    infinilm::execution::submit<infini::ops::Fill>(
+                        runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
+                        infini::ops::Fill::DefaultConfig(runtime.device().type()),
+                        inv_temp, static_cast<double>(1.0 / 0.3), inv_temp);
+                    auto scaled = infinilm::runtime::Tensor::empty(runtime, gates->shape(), gates->dtype());
+                    infinilm::execution::submit<infini::ops::Mul>(
+                        runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
+                        infini::ops::Mul::DefaultConfig(runtime.device().type()), gates, inv_temp, scaled);
+                    gates = std::move(scaled);
+                }
+                // g_proj_2 follows PyTorch's `[..., head, 3]` layout (official
+                // code views `[B,N,H,3]`).  Convert to `[1,N,3,H]` for the
+                // existing head slicing / gate-major ACLNN interface.
+                gates = gates->view({1, (infinilm::runtime::Size)seq_len,
+                                     total_num_attention_heads_, 3});
+                gates = gates->permute({0, 1, 3, 2});
+                gates = local_head_gates(gates, 3, total_num_attention_heads_, num_attention_heads_, tp_rank_);
+                // mask gates to vision tokens before sigmoid (text -> 0 -> 0.5)
+                auto gmask = vis_mask_b->view({1, (infinilm::runtime::Size)seq_len, 1, 1});
+                auto gm = infinilm::runtime::Tensor::empty(runtime, gates->shape(), gates->dtype());
+                infinilm::execution::submit<infini::ops::Mul>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                    infini::ops::Mul::DefaultConfig(runtime.device().type()), gates, gmask, gm);
+                auto gs = infinilm::runtime::Tensor::empty(runtime, gm->shape(), gm->dtype());
+                infinilm::execution::submit<infini::ops::Sigmoid>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                    infini::ops::Sigmoid::DefaultConfig(runtime.device().type()), gm, gs);
+                gates_sig = gs->view({(infinilm::runtime::Size)seq_len, 3, num_attention_heads_});
             }
-            // g_proj_2 follows PyTorch's `[..., head, 3]` layout (official
-            // code views `[B,N,H,3]`).  Convert to `[1,N,3,H]` for the
-            // existing head slicing / gate-major ACLNN interface.
-            gates = gates->view({1, (infinilm::runtime::Size)seq_len,
-                                 total_num_attention_heads_, 3});
-            gates = gates->permute({0, 1, 3, 2});
-            gates = local_head_gates(gates, 3, total_num_attention_heads_, num_attention_heads_, tp_rank_);
-            // mask gates to vision tokens before sigmoid (text -> 0 -> 0.5)
-            auto gmask = vis_mask_b->view({1, (infinilm::runtime::Size)seq_len, 1, 1});
-            auto gm = infinilm::runtime::Tensor::empty(runtime, gates->shape(), gates->dtype());
-            infinilm::execution::submit<infini::ops::Mul>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-                infini::ops::Mul::DefaultConfig(runtime.device().type()), gates, gmask, gm);
-            auto gs = infinilm::runtime::Tensor::empty(runtime, gm->shape(), gm->dtype());
-            infinilm::execution::submit<infini::ops::Sigmoid>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-                infini::ops::Sigmoid::DefaultConfig(runtime.device().type()), gm, gs);
-            auto gates_sig = gs->view({(infinilm::runtime::Size)seq_len, 3, num_attention_heads_});
 
             if (const char *dd = std::getenv("VIDEONSA_LAYER0_DUMP_DIR")) {
                 static std::atomic<int> dump_count{0};
@@ -1081,9 +1131,10 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
                                     x, mask, y);
                                 return y;
                             };
-                            auto q_vis = mask_mul(q_reshaped, vis_mask_b);
-                            auto k_vis = mask_mul(k_reshaped, vis_mask_b);
-                            auto v_vis = mask_mul(v_reshaped, vis_mask_b);
+                            const bool gate_fix = nsa_accuracy_fix_enabled();
+                            auto q_vis = gate_fix ? q_reshaped : mask_mul(q_reshaped, vis_mask_b);
+                            auto k_vis = gate_fix ? k_reshaped : mask_mul(k_reshaped, vis_mask_b);
+                            auto v_vis = gate_fix ? v_reshaped : mask_mul(v_reshaped, vis_mask_b);
                             auto q_text = mask_mul(q_reshaped, txt_mask_b);
                             auto nsa_b = nsa_prefill_vision_batch(
                                 runtime, q_vis, k_vis, v_vis, gates_sig, seg_lens,
@@ -1094,12 +1145,17 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
                                 runtime, q_text, k_reshaped, v_reshaped,
                                 num_attention_heads_, num_key_value_heads_, head_dim_, scale,
                                 /*causal=*/true, &req_offsets);
-                            auto sum_b = infinilm::runtime::Tensor::empty(
-                                runtime, nsa_b->shape(), nsa_b->dtype());
-                            infinilm::execution::submit<infini::ops::Add>(
-                                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-                                infini::ops::Add::DefaultConfig(runtime.device().type()),
-                                nsa_b, dense_b, sum_b);
+                            infinilm::runtime::Tensor sum_b;
+                            if (gate_fix) {
+                                sum_b = route_nsa_dense(runtime, nsa_b, dense_b, vis_mask_b, txt_mask_b);
+                            } else {
+                                sum_b = infinilm::runtime::Tensor::empty(
+                                    runtime, nsa_b->shape(), nsa_b->dtype());
+                                infinilm::execution::submit<infini::ops::Add>(
+                                    runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                                    infini::ops::Add::DefaultConfig(runtime.device().type()),
+                                    nsa_b, dense_b, sum_b);
+                            }
                             auto sum3 = sum_b->view(
                                 {1, (infinilm::runtime::Size)seq_len,
                                  (infinilm::runtime::Size)(num_attention_heads_ * head_dim_)});
@@ -1155,39 +1211,50 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
                             /*causal=*/true);
                         infinilm::runtime::Tensor seg_out;
                         if (seg_has_vision) {
-                            auto q_vis = infinilm::runtime::Tensor::empty(
-                                runtime, q_seg->shape(), q_seg->dtype());
-                            infinilm::execution::submit<infini::ops::Mul>(
-                                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-                                infini::ops::Mul::DefaultConfig(runtime.device().type()),
-                                q_seg, vis_seg, q_vis);
-                            auto k_vis = infinilm::runtime::Tensor::empty(
-                                runtime, k_seg->shape(), k_seg->dtype());
-                            infinilm::execution::submit<infini::ops::Mul>(
-                                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-                                infini::ops::Mul::DefaultConfig(runtime.device().type()),
-                                k_seg, vis_seg, k_vis);
-                            auto v_vis = infinilm::runtime::Tensor::empty(
-                                runtime, v_seg->shape(), v_seg->dtype());
-                            infinilm::execution::submit<infini::ops::Mul>(
-                                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-                                infini::ops::Mul::DefaultConfig(runtime.device().type()),
-                                v_seg, vis_seg, v_vis);
+                            const bool gate_fix = nsa_accuracy_fix_enabled();
+                            infinilm::runtime::Tensor q_vis = q_seg;
+                            infinilm::runtime::Tensor k_vis = k_seg;
+                            infinilm::runtime::Tensor v_vis = v_seg;
+                            if (!gate_fix) {
+                                q_vis = infinilm::runtime::Tensor::empty(
+                                    runtime, q_seg->shape(), q_seg->dtype());
+                                infinilm::execution::submit<infini::ops::Mul>(
+                                    runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                                    infini::ops::Mul::DefaultConfig(runtime.device().type()),
+                                    q_seg, vis_seg, q_vis);
+                                k_vis = infinilm::runtime::Tensor::empty(
+                                    runtime, k_seg->shape(), k_seg->dtype());
+                                infinilm::execution::submit<infini::ops::Mul>(
+                                    runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                                    infini::ops::Mul::DefaultConfig(runtime.device().type()),
+                                    k_seg, vis_seg, k_vis);
+                                v_vis = infinilm::runtime::Tensor::empty(
+                                    runtime, v_seg->shape(), v_seg->dtype());
+                                infinilm::execution::submit<infini::ops::Mul>(
+                                    runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                                    infini::ops::Mul::DefaultConfig(runtime.device().type()),
+                                    v_seg, vis_seg, v_vis);
+                            }
                             auto nsa_seg = nsa_prefill_aclnn(
                                 runtime, q_vis, k_vis, v_vis, gates_seg,
                                 num_attention_heads_, num_key_value_heads_, head_dim_,
                                 kNsaBlockSize, kNsaSelectBlocks, 256,
                                 static_cast<float>(scale));
-                            // Official VideoNSA mixed attention:
-                            //   attn = nsa(vision_only_q/k/v) + dense(text_q, full_k/v)
-                            // for every row, including vision rows (text_q=0
-                            // makes the dense term uniform, not zero).
-                            seg_out = infinilm::runtime::Tensor::empty(
-                                runtime, dense_seg->shape(), dense_seg->dtype());
-                            infinilm::execution::submit<infini::ops::Add>(
-                                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-                                infini::ops::Add::DefaultConfig(runtime.device().type()),
-                                nsa_seg, dense_seg, seg_out);
+                            if (gate_fix) {
+                                // Vision rows use NSA only; text rows dense only.
+                                seg_out = route_nsa_dense(runtime, nsa_seg, dense_seg, vis_seg, txt_seg);
+                            } else {
+                                // Official VideoNSA mixed attention:
+                                //   attn = nsa(vision_only_q/k/v) + dense(text_q, full_k/v)
+                                // for every row, including vision rows (text_q=0
+                                // makes the dense term uniform, not zero).
+                                seg_out = infinilm::runtime::Tensor::empty(
+                                    runtime, dense_seg->shape(), dense_seg->dtype());
+                                infinilm::execution::submit<infini::ops::Add>(
+                                    runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                                    infini::ops::Add::DefaultConfig(runtime.device().type()),
+                                    nsa_seg, dense_seg, seg_out);
+                            }
                         } else {
                             seg_out = dense_seg;
                         }
@@ -1224,16 +1291,22 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
                 return o_proj_->forward(runtime, attn_output);
             }
             infinilm::runtime::Tensor nsa_t;
+            const bool gate_fix = nsa_accuracy_fix_enabled();
 
-                auto q_vis = infinilm::runtime::Tensor::empty(runtime, q_reshaped->shape(), q_reshaped->dtype());
-                infinilm::execution::submit<infini::ops::Mul>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-                    infini::ops::Mul::DefaultConfig(runtime.device().type()), q_reshaped, vis_mask_b, q_vis);
-                auto k_vis = infinilm::runtime::Tensor::empty(runtime, k_reshaped->shape(), k_reshaped->dtype());
-                infinilm::execution::submit<infini::ops::Mul>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-                    infini::ops::Mul::DefaultConfig(runtime.device().type()), k_reshaped, vis_mask_b, k_vis);
-                auto v_vis = infinilm::runtime::Tensor::empty(runtime, v_reshaped->shape(), v_reshaped->dtype());
-                infinilm::execution::submit<infini::ops::Mul>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-                    infini::ops::Mul::DefaultConfig(runtime.device().type()), v_reshaped, vis_mask_b, v_vis);
+                infinilm::runtime::Tensor q_vis = q_reshaped;
+                infinilm::runtime::Tensor k_vis = k_reshaped;
+                infinilm::runtime::Tensor v_vis = v_reshaped;
+                if (!gate_fix) {
+                    q_vis = infinilm::runtime::Tensor::empty(runtime, q_reshaped->shape(), q_reshaped->dtype());
+                    infinilm::execution::submit<infini::ops::Mul>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                        infini::ops::Mul::DefaultConfig(runtime.device().type()), q_reshaped, vis_mask_b, q_vis);
+                    k_vis = infinilm::runtime::Tensor::empty(runtime, k_reshaped->shape(), k_reshaped->dtype());
+                    infinilm::execution::submit<infini::ops::Mul>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                        infini::ops::Mul::DefaultConfig(runtime.device().type()), k_reshaped, vis_mask_b, k_vis);
+                    v_vis = infinilm::runtime::Tensor::empty(runtime, v_reshaped->shape(), v_reshaped->dtype());
+                    infinilm::execution::submit<infini::ops::Mul>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                        infini::ops::Mul::DefaultConfig(runtime.device().type()), v_reshaped, vis_mask_b, v_vis);
+                }
                 try {
                     nsa_t = nsa_prefill_aclnn(runtime, q_vis, k_vis, v_vis, gates_sig,
                                               num_attention_heads_, num_key_value_heads_, head_dim_,
@@ -1261,13 +1334,18 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
                 runtime, q_text, k_reshaped, v_reshaped,
                 num_attention_heads_, num_key_value_heads_, head_dim_, scale, /*causal=*/true);
             if (aclnn_dbg) std::fprintf(stderr, "[ACLNN] dense attention ok\n");
-            // Official VideoNSA mixed attention:
-            //   attn = nsa(vision_only_q/k/v) + dense(text_q, full_k/v)
-            // The dense term is added for all rows; for vision rows text_q=0
-            // so it is the official uniform residual.
-            sum = infinilm::runtime::Tensor::empty(runtime, dense->shape(), dense->dtype());
-            infinilm::execution::submit<infini::ops::Add>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-                infini::ops::Add::DefaultConfig(runtime.device().type()), nsa_t, dense, sum);
+            if (gate_fix) {
+                // Vision rows use NSA only, text rows use dense only.
+                sum = route_nsa_dense(runtime, nsa_t, dense, vis_mask_b, txt_mask_b);
+            } else {
+                // Official VideoNSA mixed attention:
+                //   attn = nsa(vision_only_q/k/v) + dense(text_q, full_k/v)
+                // The dense term is added for all rows; for vision rows text_q=0
+                // so it is the official uniform residual.
+                sum = infinilm::runtime::Tensor::empty(runtime, dense->shape(), dense->dtype());
+                infinilm::execution::submit<infini::ops::Add>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                    infini::ops::Add::DefaultConfig(runtime.device().type()), nsa_t, dense, sum);
+            }
             if (aclnn_dbg) std::fprintf(stderr, "[ACLNN] add ok\n");
             if (const char *dd = std::getenv("VIDEONSA_LAYER0_DUMP_DIR")) {
                 static std::atomic<int> dump_count{0};

@@ -1,10 +1,22 @@
 #pragma once
 #include "nsa_serial_lane.hpp"
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #include "../../layers/attention/attention.hpp"
 #include <array>
 #include <memory>
+
+namespace infinilm::models::videonsa {
+
+// Opt-in full-NSA accuracy mode (official semantics otherwise).  Strictly "1".
+inline bool nsa_accuracy_fix_enabled() {
+    const char *value = std::getenv("VIDEONSA_NSA_GATE_FIX");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+} // namespace infinilm::models::videonsa
 
 #include <optional>
 
