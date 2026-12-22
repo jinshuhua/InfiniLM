@@ -52,9 +52,19 @@ class ModelRunner:
         self.kv_transfer_config = config.kv_transfer_config
         logger.info(f"kv_transfer_config: {self.kv_transfer_config}")
 
+        # The owner-epoch slice is a text-only contract.  Multimodal VideoNSA
+        # uses the standard paged KV path; keep the upstream owner machinery
+        # available for text-only VideoNSA models.
+        hf_config = read_hf_config(config.model_path)
+        has_multimodal_inputs = (
+            hf_config.get("image_token_id") is not None
+            or hf_config.get("video_token_id") is not None
+            or hf_config.get("vision_config") is not None
+        )
         self._nsa_paged_owner = (
             config.cache_type == "paged"
-            and read_hf_config(config.model_path).get("model_type") == "videonsa"
+            and hf_config.get("model_type") == "videonsa"
+            and not has_multimodal_inputs
         )
         if self._nsa_paged_owner and (
             config.draft_model_path is not None
