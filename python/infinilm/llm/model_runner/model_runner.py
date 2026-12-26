@@ -1,4 +1,5 @@
 import logging
+import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Generator
@@ -52,9 +53,19 @@ class ModelRunner:
         self.kv_transfer_config = config.kv_transfer_config
         logger.info(f"kv_transfer_config: {self.kv_transfer_config}")
 
+        # The owner-epoch slice is a text-only contract.  Multimodal VideoNSA
+        # uses the standard paged KV path; keep the upstream owner machinery
+        # available for text-only VideoNSA models.
+        hf_config = read_hf_config(config.model_path)
+        has_multimodal_inputs = (
+            hf_config.get("image_token_id") is not None
+            or hf_config.get("video_token_id") is not None
+            or hf_config.get("vision_config") is not None
+        )
         self._nsa_paged_owner = (
             config.cache_type == "paged"
-            and read_hf_config(config.model_path).get("model_type") == "videonsa"
+            and hf_config.get("model_type") == "videonsa"
+            and not has_multimodal_inputs
         )
         if self._nsa_paged_owner and (
             config.draft_model_path is not None
@@ -135,6 +146,35 @@ class ModelRunner:
             else None
         )
 
+        # When a VideoNSA chat request is forced past EOS for long-output tests,
+        # mask the chat-turn delimiter tokens so the model continues in assistant
+        # mode instead of emitting new user turns / template markers.  Other
+        # models (including Mamba) keep their original ignore_eos behavior.
+        self._videonsa_ignore_eos_banned_tokens = []
+        model_type = self.model_engine.model_type
+        hf_config = getattr(self.model_engine, "hf_config", {})
+        is_videonsa = model_type == "videonsa" or (
+            model_type == "qwen2_5_vl"
+            and hf_config.get("architectures")
+            == ["VideoNSAForConditionalGeneration"]
+        )
+        if (
+            self.processor is not None
+            and is_videonsa
+            and os.getenv("VIDEONSA_IGNORE_EOS_MASK", "0") == "1"
+        ):
+            tokenizer = self.processor.get_tokenizer()
+            banned_tokens = []
+            for token in ("<|endoftext|>", "<|im_end|>", "<|im_start|>"):
+                token_id = tokenizer.convert_tokens_to_ids(token)
+                if isinstance(token_id, int) and token_id >= 0:
+                    banned_tokens.append(token_id)
+            self._videonsa_ignore_eos_banned_tokens = sorted(set(banned_tokens))
+            logger.info(
+                "VideoNSA ignore_eos token mask enabled: %s",
+                self._videonsa_ignore_eos_banned_tokens,
+            )
+
         self.pipeline_control = None
         if config.pipeline_parallel_size > 1 and config.pipeline_parallel_stage == 0:
             # The bootstrap listener has closed by this point. Stage 0 now
@@ -171,7 +211,11 @@ class ModelRunner:
 
     def bind_nsa_scheduler(self, scheduler) -> None:
         """Bind the actual LLM-owned producer for the managed NSA route only."""
-        if not self._nsa_paged_owner or self._nsa_scheduler is not None:
+        if not self._nsa_paged_owner:
+            # Baseline LLMEngine calls this for every VideoNSA model.  The
+            # multimodal/ACLNN path deliberately has no managed NSA route.
+            return
+        if self._nsa_scheduler is not None:
             raise RuntimeError("NSA Scheduler binding requires one fresh NSA runner")
         from infinilm.llm.scheduler import Scheduler
 
@@ -253,6 +297,38 @@ class ModelRunner:
             kv_connector_output=kv_connector_output,
         )
 
+    def _effective_repetition_penalty(self) -> float:
+        return float(
+            self.model_engine.hf_generation_config.get("repetition_penalty", 1.0)
+        )
+
+    @staticmethod
+    def _repetition_token_ids(request, repetition_penalty: float) -> list[int]:
+        if repetition_penalty == 1.0:
+            return []
+        seen = getattr(request, "_infinilm_repetition_seen", None)
+        if seen is None:
+            seen = set()
+            token_ids = []
+            for token_id in request.prompt_token_ids:
+                if token_id not in seen:
+                    seen.add(token_id)
+                    token_ids.append(token_id)
+            request._infinilm_repetition_seen = seen
+            request._infinilm_repetition_token_ids = token_ids
+            request._infinilm_repetition_cursor = 0
+        token_ids = request._infinilm_repetition_token_ids
+        generated = request.generated_token_ids
+        cursor = request._infinilm_repetition_cursor
+        while cursor < len(generated):
+            token_id = generated[cursor]
+            cursor += 1
+            if token_id not in seen:
+                seen.add(token_id)
+                token_ids.append(token_id)
+        request._infinilm_repetition_cursor = cursor
+        return token_ids
+
     def _model_forward(self, scheduler_output):
         nsa_owner = None
         if self._nsa_paged_owner:
@@ -288,6 +364,7 @@ class ModelRunner:
                 or request.sampling_params.temperature == 0.0
                 for request in requests
             )
+            and self._effective_repetition_penalty() == 1.0
         ):
             return self._model_forward_with_speculative(scheduler_output, model_input)
 
@@ -302,6 +379,33 @@ class ModelRunner:
         model_input["random_values"] = [
             request.next_sampling_random_value() for request in requests
         ]
+        penalty_tokens = []
+        repetition_penalties = []
+        has_repetition_penalty = False
+        for request in requests:
+            repetition_penalty = self._effective_repetition_penalty()
+            if repetition_penalty != 1.0:
+                token_ids = self._repetition_token_ids(
+                    request, repetition_penalty
+                )
+                has_repetition_penalty = True
+            else:
+                token_ids = []
+            penalty_tokens.append(token_ids)
+            repetition_penalties.append(repetition_penalty)
+        if has_repetition_penalty:
+            model_input["sampling_penalty_tokens"] = penalty_tokens
+            model_input["sampling_repetition_penalties"] = repetition_penalties
+
+        if self._videonsa_ignore_eos_banned_tokens:
+            banned_tokens = [
+                self._videonsa_ignore_eos_banned_tokens
+                if getattr(request.sampling_params, "ignore_eos", False)
+                else []
+                for request in requests
+            ]
+            if any(banned_tokens):
+                model_input["sampling_banned_tokens"] = banned_tokens
 
         # Wake every stage before stage 0 enters forward. Each worker receives
         # the same metadata and then blocks in its model on the activation from

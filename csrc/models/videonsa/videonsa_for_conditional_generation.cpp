@@ -1,10 +1,15 @@
 #include "videonsa_for_conditional_generation.hpp"
+#include "../../execution/submit.hpp"
 #include "../../execution/tensor_expressions.hpp"
+#include <infini/ops.h>
 #include "../../global_state/global_state.hpp"
 #include "../../weights/weights.hpp"
 #include "../models_registry.hpp"
 #include "runtime/runtime.hpp"
+#include <cstdio>
+#include <cstdlib>
 #include <cstddef>
+#include <cstdlib>
 #include <exception>
 #include <stdexcept>
 #include <string>
@@ -65,6 +70,13 @@ VideoNSAForConditionalGeneration::VideoNSAForConditionalGeneration(infinilm::run
         model_ = this->bind_child("model", std::make_shared<std::remove_reference_t<decltype(*model_)>>(runtime, text_config, rank, attention_backend, ep));
         visual_ = this->bind_child("visual", std::make_shared<std::remove_reference_t<decltype(*visual_)>>(runtime, model_config->get_config_json()["vision_config"], dtype));
         lm_head_ = this->bind_child("lm_head", std::make_shared<std::remove_reference_t<decltype(*lm_head_)>>(runtime, hidden_size, vocab_size, false, dtype));
+        int32_t shift_value = -1;
+        auto shift_host = infinilm::runtime::Tensor::from_blob(
+            &shift_value, {1}, infinilm::runtime::DataType::kInt32,
+            infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+        last_token_shift_ = infinilm::runtime::Tensor::empty(
+            runtime, {1}, infinilm::runtime::DataType::kInt32);
+        last_token_shift_->copy_from(runtime, shift_host);
 
     } catch (...) {
         try {
@@ -98,10 +110,151 @@ void VideoNSAForConditionalGeneration::replace_embeddings(infinilm::runtime::Run
     }
 }
 
+infinilm::runtime::Tensor VideoNSAForConditionalGeneration::select_logits_input(
+    infinilm::runtime::Runtime &runtime, const Input &input,
+    const infinilm::runtime::Tensor &hidden_states) const {
+    if (input.sample_all_positions || !input.input_offsets.has_value()) {
+        return hidden_states;
+    }
+    const auto &offsets = input.input_offsets.value();
+    const size_t num_requests = offsets->numel() - 1;
+    const bool packed_prefill = hidden_states->ndim() == 3
+                             && hidden_states->size(0) == 1
+                             && hidden_states->size(1) > num_requests;
+    if (!packed_prefill) {
+        return hidden_states;
+    }
+    auto end_offsets = offsets->narrow({{0, 1, num_requests}});
+    auto last_positions = infinilm::runtime::Tensor::empty(
+        runtime, end_offsets->shape(), end_offsets->dtype());
+    infinilm::execution::submit<infini::ops::Add>(
+        runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
+        end_offsets, last_token_shift_, last_positions);
+    auto packed_hidden = hidden_states->view(
+        {hidden_states->size(1), hidden_states->size(2)});
+    auto gathered = infinilm::runtime::Tensor::empty(
+        runtime, {num_requests, hidden_states->size(2)}, hidden_states->dtype());
+    infinilm::execution::submit<infini::ops::Embedding>(
+        runtime, infini::ops::Embedding::DefaultConfig(runtime.device().type()),
+        last_positions, packed_hidden, gathered);
+    return gathered->view({1, num_requests, hidden_states->size(2)});
+}
+
+namespace {
+// Build the packed KV gather index on device from block_tables + cumsum(tot),
+// avoiding the per-step host memcpyD2H(block_tables) + host loop + memcpyH2D.
+infinilm::runtime::Tensor build_gather_idx_device(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &bt,
+    const infinilm::runtime::Tensor &cuk,
+    size_t nb, size_t w, size_t page, int64_t total) {
+    using infinilm::runtime::DataType;
+    using infinilm::runtime::Size;
+    using infinilm::runtime::Tensor;
+    const auto dev = runtime.device().type();
+    const auto pol = infinilm::execution::RecordingPolicy::DeviceOnly;
+    const auto I32 = DataType::kInt32;
+    auto empty = [&](int64_t n) { return Tensor::empty(runtime, {(Size)n}, I32); };
+    // o = 0..total-1
+    auto ones = empty(total);
+    infinilm::execution::submit<infini::ops::Fill>(runtime, pol, infini::ops::Fill::DefaultConfig(dev), ones, 1.0, ones);
+    auto cum = empty(total);
+    infinilm::execution::submit<infini::ops::Cumsum>(runtime, pol, infini::ops::Cumsum::DefaultConfig(dev),
+                                                     ones, static_cast<int64_t>(0), std::optional<DataType>{}, cum);
+    auto o = empty(total);
+    infinilm::execution::submit<infini::ops::Sub>(runtime, pol, infini::ops::Sub::DefaultConfig(dev), cum, 1.0, 1.0, o);
+    // s = bucketize(o, cuk, right=false)  -> request index per packed token
+    auto s = empty(total);
+    infinilm::execution::submit<infini::ops::Bucketize>(runtime, pol, infini::ops::Bucketize::DefaultConfig(dev),
+                                                        o, cuk, true, false, s);
+    // base = cuk[s]; local = o - base
+    auto base = empty(total);
+    infinilm::execution::submit<infini::ops::Take>(runtime, pol, infini::ops::Take::DefaultConfig(dev), cuk, s, base);
+    auto local = empty(total);
+    infinilm::execution::submit<infini::ops::Sub>(runtime, pol, infini::ops::Sub::DefaultConfig(dev), o, base, 1.0, local);
+    // blk = local // page ; off = local % page
+    auto blk = empty(total);
+    infinilm::execution::submit<infini::ops::FloorDivide>(runtime, pol, infini::ops::FloorDivide::DefaultConfig(dev),
+                                                          local, static_cast<double>(page), blk);
+    auto off = empty(total);
+    infinilm::execution::submit<infini::ops::Remainder>(runtime, pol, infini::ops::Remainder::DefaultConfig(dev),
+                                                        local, static_cast<double>(page), off);
+    // flat = s*w + blk ; phys = bt_flat[flat] ; idx = phys*page + off
+    auto sw = empty(total);
+    infinilm::execution::submit<infini::ops::Mul>(runtime, pol, infini::ops::Mul::DefaultConfig(dev), s, static_cast<double>(w), sw);
+    auto flat = empty(total);
+    infinilm::execution::submit<infini::ops::Add>(runtime, pol, infini::ops::Add::DefaultConfig(dev), sw, blk, flat);
+    auto bt_flat = bt->view({(Size)(nb * w)});
+    auto phys = empty(total);
+    infinilm::execution::submit<infini::ops::Take>(runtime, pol, infini::ops::Take::DefaultConfig(dev), bt_flat, flat, phys);
+    auto pphys = empty(total);
+    infinilm::execution::submit<infini::ops::Mul>(runtime, pol, infini::ops::Mul::DefaultConfig(dev), phys, static_cast<double>(page), pphys);
+    auto idx = empty(total);
+    infinilm::execution::submit<infini::ops::Add>(runtime, pol, infini::ops::Add::DefaultConfig(dev), pphys, off, idx);
+    return idx;
+}
+}  // namespace
+
 infinilm::InfinilmModel::Output VideoNSAForConditionalGeneration::forward(
     const infinilm::InfinilmModel::Input &input, global_state::ForwardContext &forward_context) const {
     auto &runtime = forward_context.require_runtime();
     runtime.assertOwnerThread();
+    {
+        // Official paged decode needs the per-step host snapshot (totals,
+        // cu_seqlens, maxk); graph capture is not supported for this path.
+        const bool want_snap = !runtime.isGraphRecording()
+            && forward_context.attn_metadata.total_sequence_lengths.has_value()
+            && forward_context.attn_metadata.block_tables.has_value();
+        if (want_snap) {
+            const auto &tot = *forward_context.attn_metadata.total_sequence_lengths;
+            const auto &bt = *forward_context.attn_metadata.block_tables;
+            const size_t nb = static_cast<size_t>(tot->numel());
+            const size_t w = static_cast<size_t>(bt->size(1));
+            if (nb > 0 && w > 0 && bt->numel() >= nb * w
+                && tot->dtype() == infinilm::runtime::DataType::kInt32
+                && bt->dtype() == infinilm::runtime::DataType::kInt32) {
+                const auto &host_totals =
+                    forward_context.attn_metadata.host_total_sequence_lengths;
+                if (host_totals.has_value() && host_totals->size() == nb) {
+                    forward_context.videonsa_host_totals = *host_totals;
+                } else {
+                    forward_context.videonsa_host_totals.emplace(nb);
+                    runtime.memcpyD2H(forward_context.videonsa_host_totals->data(), tot->data(), nb * sizeof(int32_t));
+                }
+                // The paged decode reads the device block table directly.
+                forward_context.videonsa_host_bt.reset();
+                forward_context.videonsa_host_bt_width = 0;
+                std::vector<int32_t> cuq(nb + 1), cuk(nb + 1, 0);
+                int64_t maxk = 0;
+                for (size_t i = 0; i < nb; ++i) {
+                    cuq[i] = static_cast<int32_t>(i);
+                    cuk[i + 1] = cuk[i] + forward_context.videonsa_host_totals->at(i);
+                    if (forward_context.videonsa_host_totals->at(i) > maxk) maxk = forward_context.videonsa_host_totals->at(i);
+                }
+                cuq[nb] = static_cast<int32_t>(nb);
+                auto qt = infinilm::runtime::Tensor::empty(runtime, {(infinilm::runtime::Size)(nb + 1)}, infinilm::runtime::DataType::kInt32);
+                auto kt = infinilm::runtime::Tensor::empty(runtime, {(infinilm::runtime::Size)(nb + 1)}, infinilm::runtime::DataType::kInt32);
+                runtime.memcpyH2D(qt->data(), cuq.data(), cuq.size() * sizeof(int32_t), false);
+                runtime.memcpyH2D(kt->data(), cuk.data(), cuk.size() * sizeof(int32_t), false);
+                forward_context.videonsa_cu_q = qt;
+                forward_context.videonsa_cu_k = kt;
+                forward_context.videonsa_maxk = maxk;
+                forward_context.videonsa_gather_idx.reset();
+            } else {
+                forward_context.videonsa_host_totals.reset();
+                forward_context.videonsa_host_bt.reset();
+                forward_context.videonsa_cu_q.reset();
+                forward_context.videonsa_cu_k.reset();
+                forward_context.videonsa_gather_idx.reset();
+            }
+        } else {
+            forward_context.videonsa_host_totals.reset();
+            forward_context.videonsa_host_bt.reset();
+            forward_context.videonsa_cu_q.reset();
+            forward_context.videonsa_cu_k.reset();
+            forward_context.videonsa_gather_idx.reset();
+        }
+    }
     if (input.pixel_values.has_value() && input.pixel_values.value().size() > 0) {
         if (!input.image_bound.has_value() || !input.tgt_sizes.has_value()) {
             throw std::runtime_error("VideoNSAForConditionalGeneration: image_bound and tgt_sizes must be provided with pixel_values");
@@ -160,12 +313,14 @@ infinilm::InfinilmModel::Output VideoNSAForConditionalGeneration::forward(
         }
 
         auto hidden_states = model_->forward_embeds(inputs_embeds, input.position_ids.value(), forward_context);
-        auto logits = lm_head_->forward(runtime, hidden_states);
+        auto lm_input = select_logits_input(runtime, input, hidden_states);
+        auto logits = lm_head_->forward(runtime, lm_input);
         return {logits};
     }
 
     auto hidden_states = model_->forward(input, forward_context);
-    auto logits = lm_head_->forward(runtime, hidden_states);
+    auto lm_input = select_logits_input(runtime, input, hidden_states);
+    auto logits = lm_head_->forward(runtime, lm_input);
     return {logits};
 }
 

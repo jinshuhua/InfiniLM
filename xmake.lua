@@ -23,6 +23,12 @@ end
 local CUDA_ROOT = os.getenv("CUDA_HOME") or os.getenv("CUDA_PATH") or "/usr/local/cuda"
 local NEUWARE_ROOT = os.getenv("NEUWARE_HOME") or "/usr/local/neuware"
 local ASCEND_ROOT = os.getenv("ASCEND_HOME_PATH") or os.getenv("ASCEND_TOOLKIT_HOME") or os.getenv("ASCEND_HOME") or "/usr/local/Ascend/ascend-toolkit/latest"
+local ASCEND_INCLUDE = nil
+if os.isdir(ASCEND_ROOT .. "/aarch64-linux/include/acl") then
+    ASCEND_INCLUDE = ASCEND_ROOT .. "/aarch64-linux/include"
+elseif os.isdir(ASCEND_ROOT .. "/include/acl") then
+    ASCEND_INCLUDE = ASCEND_ROOT .. "/include"
+end
 local MUSA_ROOT =
     os.getenv("MUSA_ROOT")
     or os.getenv("MUSA_HOME")
@@ -37,6 +43,12 @@ set_toolchains("gcc")
 if is_mode("release") then
     set_optimize("fastest")
 end
+
+option("ascend")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Enable Ascend ACLNN support for VideoNSA")
+option_end()
 
 option("cxx11-abi")
     set_default(nil)
@@ -62,6 +74,11 @@ if cxx11_abi and cxx11_abi ~= "" then
     add_defines("_GLIBCXX_USE_CXX11_ABI=" .. cxx11_abi)
 end
 
+local enable_ascend = get_config("ascend") or os.getenv("INFINILM_ENABLE_ASCEND") == "1"
+if enable_ascend and not ASCEND_INCLUDE then
+    raise("Ascend ACL headers were not found under ASCEND_ROOT: " .. ASCEND_ROOT)
+end
+
 -- Add spdlog from third_party directory
 add_includedirs("third_party/spdlog/include")
 add_includedirs("third_party/json/single_include/")
@@ -72,8 +89,8 @@ if os.isdir(NEUWARE_ROOT .. "/include") then
     add_includedirs(NEUWARE_ROOT .. "/include")
     add_linkdirs(NEUWARE_ROOT .. "/lib64")
 end
-if os.isdir(ASCEND_ROOT .. "/include") then
-    add_includedirs(ASCEND_ROOT .. "/include")
+if ASCEND_INCLUDE then
+    add_includedirs(ASCEND_INCLUDE)
     add_linkdirs(ASCEND_ROOT .. "/lib64")
 end
 if os.isdir(MUSA_ROOT .. "/include") then
@@ -143,6 +160,10 @@ target("_infinilm")
     add_includedirs("csrc")
     add_includedirs(INFINI_ROOT .. "/include")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
+    if enable_ascend then
+        add_links("opapi", "ascendcl")
+        add_defines("INFINILM_HAVE_ASCEND")
+    end
 
     add_files("csrc/**.cpp|runtime/**.cpp")
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")

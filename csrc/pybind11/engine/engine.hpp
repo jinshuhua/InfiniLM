@@ -232,6 +232,9 @@ inline void bind_infer_engine(py::module &m) {
                     "top_k",
                     "random_values",
                     "sampling_rows",
+                    "sampling_penalty_tokens",
+                    "sampling_repetition_penalties",
+                    "sampling_banned_tokens",
                     "nsa_owner_snapshot",
                 };
 
@@ -261,6 +264,20 @@ inline void bind_infer_engine(py::module &m) {
                     } else if (key == "sampling_rows") {
                         if (!item.second.is_none()) {
                             input.sampling_rows = py::cast<std::vector<std::tuple<float, float, int>>>(item.second);
+                        }
+                    } else if (key == "sampling_penalty_tokens") {
+                        if (!item.second.is_none()) {
+                            input.sampling_penalty_tokens =
+                                py::cast<std::vector<std::vector<int64_t>>>(item.second);
+                        }
+                    } else if (key == "sampling_repetition_penalties") {
+                        if (!item.second.is_none()) {
+                            input.sampling_repetition_penalties = py::cast<std::vector<float>>(item.second);
+                        }
+                    } else if (key == "sampling_banned_tokens") {
+                        if (!item.second.is_none()) {
+                            input.sampling_banned_tokens =
+                                py::cast<std::vector<std::vector<int64_t>>>(item.second);
                         }
                     }
                 }
@@ -307,7 +324,8 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("top_k", &InferEngine::Input::top_k)
         .def_readwrite("top_p", &InferEngine::Input::top_p)
         .def_readwrite("random_values", &InferEngine::Input::random_values)
-        .def_readwrite("sampling_rows", &InferEngine::Input::sampling_rows);
+        .def_readwrite("sampling_rows", &InferEngine::Input::sampling_rows)
+        .def_readwrite("sampling_banned_tokens", &InferEngine::Input::sampling_banned_tokens);
 
     py::class_<InferEngine::Output>(infer_engine, "Output")
         .def_readwrite("output_ids", &InferEngine::Output::output_ids, "Sampled token IDs")

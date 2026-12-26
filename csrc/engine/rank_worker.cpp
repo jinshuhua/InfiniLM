@@ -10,12 +10,28 @@
 #include "request_sampling.hpp"
 #include "runtime/runtime.hpp"
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <operator.h>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
+#include <vector>
 
 namespace infinilm::engine {
+
+void apply_repetition_penalty(
+    infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor logits,
+    const std::vector<std::vector<int64_t>> &penalty_tokens,
+    const std::vector<float> &repetition_penalties);
+
+size_t prepare_repetition_penalty(
+    infinilm::runtime::Runtime &runtime,
+    const std::vector<std::vector<int64_t>> &penalty_tokens,
+    const std::vector<float> &repetition_penalties);
 
 namespace {
 infinilm::runtime::Tensor clone_nsa_cpu(const std::optional<infinilm::runtime::Tensor> &value,
@@ -930,6 +946,14 @@ void RankWorker::thread_loop() {
                                         effective_args.input_offsets, local_args.cu_seqlens,
                                         effective_args.block_tables, local_args.slot_mapping);
                                 }
+                                if (rank_info_.tp_rank == 0
+                                    && local_args.sampling_penalty_tokens.has_value()
+                                    && local_args.sampling_repetition_penalties.has_value()) {
+                                    prepare_repetition_penalty(
+                                        *runtime_,
+                                        *local_args.sampling_penalty_tokens,
+                                        *local_args.sampling_repetition_penalties);
+                                }
                                 auto model_output = model_->forward(model_args, forward_context_);
                                 logits = model_output.logits;
                                 hidden_states = model_output.hidden_states;
@@ -999,6 +1023,72 @@ void RankWorker::thread_loop() {
                                                        && logits_positions == n_out
                                                        && logits->is_contiguous()
                                                        && (sample_all_positions || logits_are_last_token_only);
+                                const bool has_repetition_penalty =
+                                    local_args.sampling_penalty_tokens.has_value()
+                                    && local_args.sampling_repetition_penalties.has_value()
+                                    && !sample_all_positions
+                                    && n_out > 0;
+                                if (has_repetition_penalty) {
+                                    const auto &penalty_tokens = local_args.sampling_penalty_tokens.value();
+                                    const auto &penalty_values = local_args.sampling_repetition_penalties.value();
+                                    if (penalty_tokens.size() != n_out
+                                        || penalty_values.size() != n_out) {
+                                        throw std::invalid_argument(
+                                            "repetition penalty metadata must match sampled rows");
+                                    }
+                                    if (batch_greedy) {
+                                        apply_repetition_penalty(
+                                            *runtime_,
+                                            logits->view({logits_positions, vocab_size}),
+                                            penalty_tokens,
+                                            penalty_values);
+                                    } else {
+                                        for (size_t i{0}; i < n_out; ++i) {
+                                            size_t score_idx = i;
+                                            if (!logits_are_last_token_only) {
+                                                score_idx = static_cast<size_t>(input_offsets[i + 1] - 1);
+                                            }
+                                            auto score_2d = logits->view({logits_positions, vocab_size})
+                                                                ->narrow({{0, score_idx, 1}})
+                                                                ->view({1, vocab_size});
+                                            std::vector<std::vector<int64_t>> row_tokens{penalty_tokens[i]};
+                                            std::vector<float> row_values{penalty_values[i]};
+                                            apply_repetition_penalty(
+                                                *runtime_,
+                                                score_2d,
+                                                row_tokens,
+                                                row_values);
+                                        }
+                                    }
+                                }
+                                if (local_args.sampling_banned_tokens.has_value()) {
+                                    const auto &banned_tokens =
+                                        local_args.sampling_banned_tokens.value();
+                                    if (banned_tokens.size() != n_out) {
+                                        throw std::invalid_argument(
+                                            "banned token metadata must match sampled rows");
+                                    }
+                                    if (logits_are_last_token_only) {
+                                        apply_banned_tokens(
+                                            *runtime_,
+                                            logits->view({logits_positions, vocab_size}),
+                                            banned_tokens);
+                                    } else {
+                                        for (size_t i{0}; i < n_out; ++i) {
+                                            size_t score_idx = i;
+                                            score_idx = static_cast<size_t>(
+                                                input_offsets[i + 1] - 1);
+                                            auto score_2d =
+                                                logits->view({logits_positions, vocab_size})
+                                                    ->narrow({{0, score_idx, 1}})
+                                                    ->view({1, vocab_size});
+                                            std::vector<std::vector<int64_t>> row_banned{
+                                                banned_tokens[i]};
+                                            apply_banned_tokens(
+                                                *runtime_, score_2d, row_banned);
+                                        }
+                                    }
+                                }
                                 if (batch_greedy) {
                                     float random_val = 0.0f;
                                     if (!local_args.random_values.has_value()) {
@@ -1045,6 +1135,17 @@ void RankWorker::thread_loop() {
                                 output_ids = output_ids->to(*runtime_, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
 
                                 runtime_->syncStream();
+                                if (runtime_->device().type()
+                                        == infinilm::runtime::Device::Type::kAscend
+                                    && effective_args.input_ids
+                                    && effective_args.input_ids.value()->numel() > n_req) {
+                                    // Variable prefill shapes each construct new
+                                    // per-shape operators; clear them before the
+                                    // next Ascend run so cached device buffers do
+                                    // not accumulate across long-serving requests.
+                                    // Other backends keep their operator caches.
+                                    infini::ops::ClearAllOperatorCaches();
+                                }
                                 if (nsa_pool_epoch_) {
                                     model_->finish_paged_owner(true);
                                     forward_context_.nsa_owner.reset();

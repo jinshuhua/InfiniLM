@@ -34,6 +34,70 @@ DEFAULT_REQUEST_TIMEOUT = float(
     os.environ.get("INFINILM_SERVER_REQUEST_TIMEOUT", "1000.0")
 )
 
+# Chat/vision template tokens that VideoNSA can emit after a forced EOS
+# continuation.  Cleanup is applied only to VideoNSA responses at the HTTP
+# layer so other models keep the framework's original detokenization behavior.
+_VIDEONSA_SPECIAL_TOKENS = (
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<|vision_start|>",
+    "<|vision_end|>",
+    "<|image_pad|>",
+    "<|video_pad|>",
+)
+
+
+def _is_videonsa_model(model_path: str) -> bool:
+    try:
+        with open(
+            os.path.join(model_path, "config.json"), encoding="utf-8"
+        ) as config_file:
+            config = json.load(config_file)
+    except (OSError, ValueError):
+        return False
+    architectures = config.get("architectures") or []
+    if any("videonsa" in str(architecture).lower() for architecture in architectures):
+        return True
+    return "videonsa" in str(config.get("model_type", "")).lower()
+
+
+def _strip_videonsa_special_tokens(text: str) -> str:
+    for token in _VIDEONSA_SPECIAL_TOKENS:
+        text = text.replace(token, "")
+    return text
+
+
+class _VideoNSASpecialTokenStreamFilter:
+    """Drop VideoNSA special tokens even when split across stream chunks."""
+
+    def __init__(self):
+        self._pending = ""
+
+    def feed(self, text: str) -> str:
+        self._pending += text
+        for token in _VIDEONSA_SPECIAL_TOKENS:
+            self._pending = self._pending.replace(token, "")
+        hold = 0
+        for token in _VIDEONSA_SPECIAL_TOKENS:
+            max_check = min(len(self._pending), len(token) - 1)
+            for length in range(max_check, 0, -1):
+                if token.startswith(self._pending[-length:]):
+                    hold = max(hold, length)
+                    break
+        if hold:
+            emit = self._pending[:-hold]
+            self._pending = self._pending[-hold:]
+            return emit
+        emit = self._pending
+        self._pending = ""
+        return emit
+
+    def flush(self) -> str:
+        emit = self._pending
+        self._pending = ""
+        return _strip_videonsa_special_tokens(emit)
+
 
 def sse_json(payload):
     return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
@@ -183,6 +247,7 @@ class InferenceServer:
         self.model_path = model_path
         # vLLM-like served model id: directory name of model_path
         self.model_id = os.path.basename(os.path.normpath(model_path)) or "model"
+        self._videonsa_special_tokens = _is_videonsa_model(model_path)
         self.device = device
         self.dtype = dtype
         self.tensor_parallel_size = tensor_parallel_size
@@ -334,6 +399,44 @@ class InferenceServer:
                     return response
                 return JSONResponse(content=response)
 
+        # OpenAI-compatible text completions (no chat template) for models such
+        # as mamba-1.4b and for clients that call /v1/completions directly.
+        @app.post("/completions")
+        @app.post("/v1/completions")
+        async def completions(request: Request):
+            try:
+                data = await request.json()
+            except Exception as e:
+                logger.error(f"Failed to parse request JSON: {e}")
+                return JSONResponse(content={"error": "Invalid JSON"}, status_code=400)
+
+            if not isinstance(data, dict):
+                return JSONResponse(
+                    content={"error": "Request must be an object"}, status_code=400
+                )
+
+            try:
+                self._completion_prompt_kwargs(data)
+                self._build_sampling_params(data)
+            except (ValueError, TypeError) as e:
+                return JSONResponse(
+                    content={
+                        "error": {"message": str(e), "type": "invalid_request_error"}
+                    },
+                    status_code=400,
+                )
+
+            request_id = f"cmpl-{uuid.uuid4().hex}"
+            if data.get("stream", False):
+                return StreamingResponse(
+                    self._stream_completion(request_id, data, request),
+                    media_type="text/event-stream",
+                )
+            response = await self._completion(request_id, data, request)
+            if isinstance(response, JSONResponse):
+                return response
+            return JSONResponse(content=response)
+
         @app.get("/health")
         async def health():
             # Expose engine health so babysitter/registry can treat backend as unhealthy.
@@ -452,6 +555,11 @@ class InferenceServer:
         req = None
         _abort_reason = FinishReason.CANCELED
         parser = None
+        special_filter = (
+            _VideoNSASpecialTokenStreamFilter()
+            if self._videonsa_special_tokens
+            else None
+        )
 
         try:
             messages = data.get("messages", [])
@@ -466,10 +574,8 @@ class InferenceServer:
                 chat_template_kwargs=data.get("chat_template_kwargs") or {},
             )
             parser = self._agent_parser(data, req)
+            role_sent = False
 
-            yield sse_json(
-                chunk_json(request_id, role="assistant", model=self.model_id)
-            )
 
             async for token_output in self.engine.stream_request(
                 req,
@@ -504,17 +610,39 @@ class InferenceServer:
                     break
 
                 if token_output.token_text:
-                    events = (
-                        parser.feed(token_output.token_text)
-                        if parser
-                        else [{"content": token_output.token_text}]
-                    )
-                    for delta in events:
-                        chunk = chunk_json(request_id, model=self.model_id)
-                        chunk["choices"][0]["delta"] = delta
-                        yield sse_json(chunk)
+                    token_text = token_output.token_text
+                    if special_filter is not None:
+                        token_text = special_filter.feed(token_text)
+                    if token_text:
+                        events = (
+                            parser.feed(token_text)
+                            if parser
+                            else [{"content": token_text}]
+                        )
+                        for delta in events:
+                            if not role_sent:
+                                delta = {"role": "assistant", **delta}
+                                role_sent = True
+                            chunk = chunk_json(request_id, model=self.model_id)
+                            chunk["choices"][0]["delta"] = delta
+                            yield sse_json(chunk)
 
                 if token_output.finished:
+                    if special_filter is not None:
+                        tail = special_filter.flush()
+                        if tail:
+                            events = (
+                                parser.feed(tail)
+                                if parser
+                                else [{"content": tail}]
+                            )
+                            for delta in events:
+                                if not role_sent:
+                                    delta = {"role": "assistant", **delta}
+                                    role_sent = True
+                                chunk = chunk_json(request_id, model=self.model_id)
+                                chunk["choices"][0]["delta"] = delta
+                                yield sse_json(chunk)
                     finish_reason = self._convert_finish_reason(
                         token_output.finish_reason
                     )
@@ -522,6 +650,9 @@ class InferenceServer:
                         for delta in parser.feed(
                             "", final=True, finish_reason=finish_reason or "stop"
                         ):
+                            if not role_sent:
+                                delta = {"role": "assistant", **delta}
+                                role_sent = True
                             last = chunk_json(request_id, model=self.model_id)
                             last["choices"][0]["delta"] = delta
                             yield sse_json(last)
@@ -631,6 +762,8 @@ class InferenceServer:
                     break
 
             output_text = output_text.strip()
+            if self._videonsa_special_tokens:
+                output_text = _strip_videonsa_special_tokens(output_text).strip()
             finish_reason = self._convert_finish_reason(req.finish_reason)
 
             response = completion_json(
@@ -674,6 +807,209 @@ class InferenceServer:
             # req.close() is handled by stream_request.finally.
             if req and not req.is_finished():
                 self.engine.add_aborted_req(req, _abort_reason)
+
+    def _completion_prompt_kwargs(self, data: dict) -> dict:
+        """Normalize the OpenAI ``prompt`` field into engine kwargs.
+
+        Supports ``str``, ``List[int]`` (token ids), ``List[str]`` and
+        ``List[List[int]]`` with a single element (the common vllm bench case).
+        """
+        prompt = data.get("prompt")
+        if prompt is None:
+            prompt = data.get("text")
+        if prompt is None:
+            raise ValueError("No prompt provided")
+        if isinstance(prompt, str):
+            return {"prompt": prompt, "prompt_token_ids": None}
+        if isinstance(prompt, (list, tuple)):
+            if len(prompt) == 0:
+                raise ValueError("Empty prompt")
+            first = prompt[0]
+            if isinstance(first, (list, tuple)):
+                if len(prompt) != 1:
+                    raise ValueError("batching is not supported; send one prompt")
+                ids = list(first)
+                if not all(isinstance(item, int) for item in ids):
+                    raise ValueError("prompt token ids must be integers")
+                return {"prompt": None, "prompt_token_ids": ids}
+            if isinstance(first, int):
+                return {
+                    "prompt": None,
+                    "prompt_token_ids": [int(item) for item in prompt],
+                }
+            if isinstance(first, str):
+                if len(prompt) != 1:
+                    raise ValueError("batching is not supported; send one prompt")
+                return {"prompt": first, "prompt_token_ids": None}
+        raise ValueError(f"unsupported prompt type: {type(prompt)!r}")
+
+    def _completion_response(self, request_id, text, finish_reason, req):
+        prompt_tokens = req.get_prompt_length()
+        completion_tokens = req.get_num_generated_tokens()
+        return {
+            "id": request_id,
+            "object": "text_completion",
+            "created": int(time.time()),
+            "model": self.model_id,
+            "choices": [
+                {
+                    "index": 0,
+                    "text": text,
+                    "logprobs": None,
+                    "finish_reason": finish_reason,
+                }
+            ],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": req.get_total_length(),
+            },
+        }
+
+    def _completion_chunk(self, request_id, text, finish_reason=None):
+        return {
+            "id": request_id,
+            "object": "text_completion",
+            "created": int(time.time()),
+            "model": self.model_id,
+            "choices": [
+                {
+                    "index": 0,
+                    "text": text or "",
+                    "logprobs": None,
+                    "finish_reason": finish_reason,
+                }
+            ],
+        }
+
+    async def _completion(self, request_id: str, data: dict, http_request: Request):
+        """Handle non-streaming text completion request."""
+        req = None
+        _abort_reason = FinishReason.CANCELED
+        try:
+            prompt_kwargs = self._completion_prompt_kwargs(data)
+            sampling_params = self._build_sampling_params(data)
+            req = self.engine.add_request(
+                messages=None,
+                apply_chat_template=False,
+                add_generation_prompt=False,
+                prompt=prompt_kwargs["prompt"],
+                prompt_token_ids=prompt_kwargs["prompt_token_ids"],
+                sampling_params=sampling_params,
+                request_id=request_id,
+                request_data=data,
+            )
+
+            output_text = ""
+            async for token_output in self.engine.stream_request(
+                req,
+                timeout=DEFAULT_STREAM_TIMEOUT,
+                request_timeout=DEFAULT_REQUEST_TIMEOUT,
+            ):
+                if await http_request.is_disconnected():
+                    logger.info(f"Client disconnected for request {request_id}")
+                    break
+                if token_output.finish_reason == FinishReason.TIMEOUT:
+                    _abort_reason = FinishReason.TIMEOUT
+                    logger.warning(f"Request {request_id} exceeded its deadline")
+                    if req and not req.is_finished():
+                        self.engine.add_aborted_req(req, FinishReason.TIMEOUT)
+                    return JSONResponse(
+                        content={
+                            "error": {
+                                "message": "Request deadline exceeded",
+                                "type": "timeout_error",
+                            }
+                        },
+                        status_code=504,
+                    )
+                if token_output.token_text:
+                    output_text += token_output.token_text
+                if token_output.finished:
+                    break
+
+            finish_reason = self._convert_finish_reason(req.finish_reason) or "stop"
+            return self._completion_response(
+                request_id, output_text.strip(), finish_reason, req
+            )
+
+        except asyncio.CancelledError:
+            logger.info(f"Request {request_id} was cancelled")
+            raise
+        except Exception as e:
+            logger.error(f"Completion error for {request_id}: {e}", exc_info=True)
+            _abort_reason = FinishReason.ERROR
+            return JSONResponse(content={"error": str(e)}, status_code=500)
+        finally:
+            if req and not req.is_finished():
+                self.engine.add_aborted_req(req, _abort_reason)
+
+    async def _stream_completion(self, request_id: str, data: dict, http_request: Request):
+        """Handle streaming text completion request (SSE, text_completion chunks)."""
+        req = None
+        include_usage = bool((data.get("stream_options") or {}).get("include_usage"))
+        try:
+            prompt_kwargs = self._completion_prompt_kwargs(data)
+            sampling_params = self._build_sampling_params(data)
+            req = self.engine.add_request(
+                messages=None,
+                apply_chat_template=False,
+                add_generation_prompt=False,
+                prompt=prompt_kwargs["prompt"],
+                prompt_token_ids=prompt_kwargs["prompt_token_ids"],
+                sampling_params=sampling_params,
+                request_id=request_id,
+                request_data=data,
+            )
+
+            async for token_output in self.engine.stream_request(
+                req,
+                timeout=DEFAULT_STREAM_TIMEOUT,
+                request_timeout=DEFAULT_REQUEST_TIMEOUT,
+            ):
+                if await http_request.is_disconnected():
+                    break
+                if token_output.finish_reason == FinishReason.TIMEOUT:
+                    if req and not req.is_finished():
+                        self.engine.add_aborted_req(req, FinishReason.TIMEOUT)
+                    yield sse_json(
+                        {
+                            "error": {
+                                "message": "Request deadline exceeded",
+                                "type": "timeout_error",
+                            }
+                        }
+                    )
+                    yield "data: [DONE]\n\n"
+                    return
+                if token_output.token_text:
+                    yield sse_json(
+                        self._completion_chunk(request_id, token_output.token_text)
+                    )
+                if token_output.finished:
+                    break
+
+            finish_reason = self._convert_finish_reason(req.finish_reason) or "stop"
+            yield sse_json(
+                self._completion_chunk(request_id, "", finish_reason=finish_reason)
+            )
+            if include_usage:
+                response = self._completion_response(
+                    request_id, "", finish_reason, req
+                )
+                response["choices"] = []
+                yield sse_json(response)
+            yield "data: [DONE]\n\n"
+
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"Stream completion error for {request_id}: {e}", exc_info=True)
+            yield sse_json(error_json(e))
+            yield "data: [DONE]\n\n"
+        finally:
+            if req and not req.is_finished():
+                self.engine.add_aborted_req(req, FinishReason.CANCELED)
 
     def _agent_parser(self, data, req):
         if self.tool_call_parser == "none":

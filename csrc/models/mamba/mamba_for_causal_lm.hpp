@@ -24,7 +24,8 @@ public:
                const layers::moe::EPConfig &ep_config);
     infinilm::runtime::Tensor forward(const infinilm::runtime::Tensor &hidden_states,
                                       const global_state::ForwardContext &forward_context,
-                                      const state_routing::Plan *route = nullptr) const;
+                                      const state_routing::Plan *route = nullptr,
+                                      size_t state_base = 0) const;
     void process_weights_after_loading(infinilm::runtime::Runtime &, bool pre_transpose) override {
         // The model traversal has already processed dt_proj and its other children.
         dt_projection_prepacked_ = pre_transpose;
@@ -56,7 +57,21 @@ public:
                const layers::moe::EPConfig &ep_config);
     infinilm::runtime::Tensor forward(const infinilm::runtime::Tensor &hidden_states,
                                       const global_state::ForwardContext &forward_context,
-                                      const state_routing::Plan *route = nullptr) const;
+                                      const state_routing::Plan *route = nullptr,
+                                      size_t state_base = 0) const;
+
+    // Split pieces used by MambaModel to fuse the residual add of one block with
+    // the RMSNorm of the next via FusedAddRmsNorm (one dispatch instead of two).
+    infinilm::runtime::Tensor norm_forward(infinilm::runtime::Runtime &runtime,
+                                           const infinilm::runtime::Tensor &x) const;
+    infinilm::runtime::Tensor mixer_forward(infinilm::runtime::Runtime &runtime,
+                                            const infinilm::runtime::Tensor &normed,
+                                            const global_state::ForwardContext &forward_context,
+                                            const state_routing::Plan *route,
+                                            size_t state_base = 0) const;
+    void add_norm_inplace(infinilm::runtime::Runtime &runtime,
+                          infinilm::runtime::Tensor &x,
+                          infinilm::runtime::Tensor &residual) const;
 
 private:
     std::shared_ptr<infinilm::layers::RMSNorm> norm_;

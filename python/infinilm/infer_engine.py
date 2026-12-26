@@ -11,6 +11,67 @@ from . import _core as infinicore
 from .exception_utils import handle_oom_and_exit
 from .modeling_utils import _declares_tied_embeddings, parse_dtype
 
+# VideoNSA official-mode defaults. Only the official NSA construction is
+# supported; there is no alternate dense/flash decode preset.
+_OFFICIAL_DEFAULTS = {
+    "VIDEONSA_PREFILL_SEGMENT": "1",
+    "VIDEONSA_ROPE_OPS": "1",
+}
+
+_ACLNN_ON = {
+    "VIDEONSA_ACLNN_MAX_SEQ": "8192",
+}
+
+_DEBUG_VARS = (
+    "INFINILM_GRAPHDBG",
+    "INFINILM_SCHED_TRACE",
+    "INFINILM_STEP_TRACE",
+    "INFINILM_PREP_TRACE",
+    "INFINILM_TOK_TRACE",
+    "INFINILM_MM_DEBUG",
+    "VIDEONSA_NSA_DBG",
+    "VIDEONSA_VIS_TRACE",
+    "VIDEONSA_VIS_TIME",
+    "VIDEONSA_VIS_BLOCK_TIME",
+    "VIDEONSA_NSA_TIME",
+    "VIDEONSA_BATCH_TIME",
+    "VIDEONSA_PREFILL_TIME",
+)
+
+
+def _apply_env_aliases() -> None:
+    """Materialise official VideoNSA defaults (only when not set)."""
+    mode = os.environ.get("VIDEONSA_MODE", "").strip().lower()
+    if mode not in ("", "official"):
+        raise ValueError(
+            f"Unsupported VIDEONSA_MODE={mode!r}; only the official NSA mode is supported"
+        )
+    rope_ops_explicit = "VIDEONSA_ROPE_OPS" in os.environ
+    rope_native_explicit = "VIDEONSA_ROPE_NATIVE" in os.environ
+    for key, value in _OFFICIAL_DEFAULTS.items():
+        os.environ.setdefault(key, value)
+
+    # On Ascend the fused RotaryEmbedding path is faster than the primitive
+    # rope_ops graph once the per-model RoPE tables are shared across layers.
+    if (not rope_ops_explicit
+            and os.environ.get("INFINILM_ASCEND_910C", "") == "1"):
+        if (os.environ.get("VIDEONSA_ROPE_NATIVE", "") == "1"
+                or not rope_native_explicit):
+            os.environ["VIDEONSA_ROPE_OPS"] = "0"
+            if not rope_native_explicit:
+                os.environ["VIDEONSA_ROPE_NATIVE"] = "1"
+
+    if os.environ.get("VIDEONSA_ACLNN", "").strip() == "1":
+        for key, value in _ACLNN_ON.items():
+            os.environ.setdefault(key, value)
+
+    if os.environ.get("INFINILM_DEBUG", "") == "1":
+        for name in _DEBUG_VARS:
+            os.environ.setdefault(name, "1")
+
+
+_apply_env_aliases()
+
 _MODEL_DEFAULTS = {
     "gpt2": {"torch_dtype": "float32"},
     "mistral": {"torch_dtype": "bfloat16"},
@@ -291,6 +352,19 @@ class InferEngine(_infinilm.InferEngine):
     def model_type(self):
         return self.hf_config["model_type"]
 
+    def get_nsa_pool_epoch(self):
+        """Return None when this engine has no managed NSA pool.
+
+        Baseline LLMEngine queries this for every VideoNSA model, including
+        multimodal checkpoints that intentionally bypass NSA owner mode.
+        """
+        try:
+            return super().get_nsa_pool_epoch()
+        except RuntimeError as exc:
+            if "live VideoNSA engine" in str(exc):
+                return None
+            raise
+
     @property
     def eos_token_id(self):
         # HuggingFace priority: generation_config.json > config.json
@@ -343,6 +417,9 @@ class InferEngine(_infinilm.InferEngine):
         top_p=None,
         random_values=None,
         sampling_rows=None,
+        sampling_penalty_tokens=None,
+        sampling_repetition_penalties=None,
+        sampling_banned_tokens=None,
         nsa_owner_snapshot=None,
     ):
         def unwrap_tensor(tensor):
@@ -404,6 +481,9 @@ class InferEngine(_infinilm.InferEngine):
             top_p=top_p,
             random_values=random_values,
             sampling_rows=sampling_rows,
+            sampling_penalty_tokens=sampling_penalty_tokens,
+            sampling_repetition_penalties=sampling_repetition_penalties,
+            sampling_banned_tokens=sampling_banned_tokens,
             nsa_owner_snapshot=nsa_owner_snapshot,
         )
 
@@ -432,6 +512,9 @@ class InferEngine(_infinilm.InferEngine):
         top_p=None,
         random_values=None,
         sampling_rows=None,
+        sampling_penalty_tokens=None,
+        sampling_repetition_penalties=None,
+        sampling_banned_tokens=None,
         nsa_owner_snapshot=None,
     ):
         try:
@@ -507,6 +590,9 @@ class InferEngine(_infinilm.InferEngine):
                         top_p=top_p,
                         random_values=random_values,
                         sampling_rows=sampling_rows,
+                        sampling_penalty_tokens=sampling_penalty_tokens,
+                        sampling_repetition_penalties=sampling_repetition_penalties,
+                        sampling_banned_tokens=sampling_banned_tokens,
                         nsa_owner_snapshot=nsa_owner_snapshot,
                     )
                 )

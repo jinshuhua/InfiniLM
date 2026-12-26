@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <future>
 #include <limits>
 #include <stdexcept>
@@ -158,7 +159,17 @@ InferEngine::InferEngine(
     if (kv_cache_dtype.has_value()) {
         this->model_config_->set_kv_quant_scheme(kv_cache_dtype.value());
     }
+    // NSA owner-epoch slices are text-only.  Keep the upstream owner path for
+    // text-only VideoNSA models, but bypass it for multimodal checkpoints.
+    const auto &nsa_config = model_config_->get_config_json();
+    auto has_non_null = [&](const char *key) {
+        auto it = nsa_config.find(key);
+        return it != nsa_config.end() && !it->is_null();
+    };
+    const bool nsa_owner_epoch_enabled = !(has_non_null("image_token_id")
+        || has_non_null("video_token_id") || has_non_null("vision_config"));
     if (model_config_->get<std::string>("model_type") == "videonsa"
+        && nsa_owner_epoch_enabled
         && dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config_.get()) != nullptr) {
         nsa_pool_epoch_ = issue_nsa_pool_epoch();
     }
@@ -410,6 +421,26 @@ InferEngine::Input::to_model_input(
         return result;
     };
 
+    // The processor builds these small metadata tensors on the host and the
+    // engine then copies them to the device.  Keep the host values too so an
+    // attention backend that needs host-side lengths (e.g. ACLNN's
+    // aclIntArray contract) can avoid a device-to-host sync every decode step.
+    std::optional<std::vector<int32_t>> host_total_sequence_lengths;
+    if (total_sequence_lengths.has_value()
+        && total_sequence_lengths.value()->device().type() == infinilm::runtime::Device::Type::kCpu
+        && total_sequence_lengths.value()->dtype() == infinilm::runtime::DataType::kInt32
+        && total_sequence_lengths.value()->ndim() == 1
+        && total_sequence_lengths.value()->is_contiguous()) {
+        const auto &lengths = total_sequence_lengths.value();
+        const auto count = static_cast<size_t>(lengths->numel());
+        host_total_sequence_lengths.emplace(count);
+        if (count > 0) {
+            std::memcpy(host_total_sequence_lengths->data(),
+                        lengths->data(),
+                        count * sizeof(int32_t));
+        }
+    }
+
     const bool is_prefill = input_ids.has_value()
                          && total_sequence_lengths.has_value()
                          && input_ids.value()->numel()
@@ -462,6 +493,10 @@ InferEngine::Input::to_model_input(
     attn_metadata.first_past_sequence_length = first_past_sequence_length;
     attn_metadata.first_total_sequence_length = first_total_sequence_length;
     attn_metadata.logical_kv_upper_bound = logical_kv_upper_bound;
+    if (host_total_sequence_lengths.has_value()) {
+        attn_metadata.host_total_sequence_lengths =
+            std::move(host_total_sequence_lengths);
+    }
 
     forward_context.mamba_metadata = {
         input.input_offsets,
@@ -509,6 +544,24 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
                 || !std::isfinite(top_p) || top_p < 0.0f || top_p > 1.0f
                 || top_k <= 0) {
                 throw std::invalid_argument("sampling_rows contains invalid parameters");
+            }
+        }
+    }
+    if (input.sampling_banned_tokens.has_value()) {
+        if (input.sample_all_positions || !input.input_offsets.has_value()
+            || input.input_offsets.value()->ndim() != 1
+            || input.input_offsets.value()->size(0) < 2
+            || input.sampling_banned_tokens->size()
+                != input.input_offsets.value()->size(0) - 1) {
+            throw std::invalid_argument(
+                "sampling_banned_tokens requires one value per request and last-token sampling");
+        }
+        for (const auto &row : *input.sampling_banned_tokens) {
+            for (const int64_t token : row) {
+                if (token < 0) {
+                    throw std::invalid_argument(
+                        "sampling_banned_tokens contains a negative token id");
+                }
             }
         }
     }

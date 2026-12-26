@@ -10,6 +10,7 @@
 #include "runtime/runtime.hpp"
 #include "runtime/tensor.hpp"
 #include <memory>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include <utility>

@@ -96,6 +96,11 @@ public:
         // Sampling parameters in request order. The scalar fields above remain
         // the direct-engine default when this optional batch input is absent.
         std::optional<std::vector<std::tuple<float, float, int>>> sampling_rows;
+        // Per-request unique prompt+output token ids for repetition penalty.
+        std::optional<std::vector<std::vector<int64_t>>> sampling_penalty_tokens;
+        std::optional<std::vector<float>> sampling_repetition_penalties;
+        // Per-request token ids whose logits are masked to -inf before sampling.
+        std::optional<std::vector<std::vector<int64_t>>> sampling_banned_tokens;
 
         std::optional<nsa::Snapshot> nsa_owner_snapshot;
 
