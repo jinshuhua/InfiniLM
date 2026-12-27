@@ -160,6 +160,12 @@ infinilm::runtime::Tensor VideoNSAVisionAttention::forward(infinilm::runtime::Ru
     constexpr double kDenseScoreBudgetBytes = 4.0 * 1024.0 * 1024.0 * 1024.0;
     const bool use_flash_for_dense_budget =
         single_attention_segment && dense_score_bytes > kDenseScoreBudgetBytes;
+    if (use_flash_for_dense_budget && !flash_varlen_ok.load()) {
+        throw std::runtime_error(
+            "VideoNSA: large single-image vision attention requires varlen flash, "
+            "but the flash path was disabled after an earlier failure; refusing "
+            "dense fallback");
+    }
     if (flash_varlen_ok.load() && cu_window_seqlens != nullptr
         && (cu_window_seqlens->size() > 2 || use_flash_for_dense_budget)) {
         try {
