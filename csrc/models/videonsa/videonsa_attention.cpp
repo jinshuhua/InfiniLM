@@ -680,6 +680,14 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
     auto hidden_states_mutable = hidden_states;
     const size_t batch_size = hidden_states->size(0);
     const size_t seq_len = hidden_states->size(1);
+    // Scheduler packed prefill concatenates multiple requests into one
+    // [1, sum_tokens] sequence.  Such a batch is only safe when the attention
+    // implementation can segment it by input_offsets (or handle the text-only
+    // packed varlen path).  Do not silently fall back to one causal sequence.
+    const bool packed_multi_request =
+        !is_decode && batch_size == 1
+        && attn_metadata.input_offsets.has_value()
+        && attn_metadata.input_offsets.value()->numel() > 2;
     auto [q, k, v] = qkv_proj_->forward_split(runtime, hidden_states_mutable);
 
     auto pos_shape = positions->shape();
@@ -1066,6 +1074,11 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
                     }
                 }
             }
+            if (packed_multi_request && !segment_prefill) {
+                throw std::runtime_error(
+                    "VideoNSA: multiple packed prefill requests require per-request "
+                    "segmentation; refusing cross-request attention fallback");
+            }
             if (segment_prefill) {
                 // Fast path: when every segment carries vision and every
                 // segment fits the "all blocks selected" regime, the sparse
@@ -1419,6 +1432,12 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
                     } else {
                         offsets_valid = false;
                     }
+                }
+                if (packed_multi_request && !offsets_valid) {
+                    throw std::runtime_error(
+                        "VideoNSA: packed multi-request text prefill has invalid "
+                        "request offsets or a non-zero past prefix; refusing "
+                        "cross-request attention fallback");
                 }
                 if (offsets_valid) packed_cu_seqlens = &packed_offsets;
             }
