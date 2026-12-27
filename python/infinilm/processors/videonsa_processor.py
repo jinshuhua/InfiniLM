@@ -13,9 +13,11 @@ from typing_extensions import override
 
 from .processor import InfinilmProcessor
 
-# Image/video preprocessing defaults come from the model's processor config.
-# INFINILM_VIDEONSA_IMAGE_MAX_PIXELS remains an explicit override for
-# performance experiments.
+# Keep the established 2M image budget as the safe default.  The model's
+# official 12.8M limit is available explicitly through
+# INFINILM_VIDEONSA_IMAGE_MAX_PIXELS; the larger path can need more workspace
+# than the current Ascend runtime can allocate for a single operator.
+_DEFAULT_IMAGE_MAX_PIXELS = "2000000"
 
 # ---------------------------------------------------------------------------
 # Media input compatibility.
@@ -225,7 +227,9 @@ class VideoNSAProcessor(InfinilmProcessor):
 
     def _configure_media_processors_from_env(self):
         image_processor = getattr(self.processor, "image_processor", None)
-        image_max_pixels = os.getenv("INFINILM_VIDEONSA_IMAGE_MAX_PIXELS")
+        image_max_pixels = os.getenv(
+            "INFINILM_VIDEONSA_IMAGE_MAX_PIXELS", _DEFAULT_IMAGE_MAX_PIXELS
+        )
         image_min_pixels = os.getenv("INFINILM_VIDEONSA_IMAGE_MIN_PIXELS")
         if image_processor is not None and image_max_pixels:
             value = int(image_max_pixels)
