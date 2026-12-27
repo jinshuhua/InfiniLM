@@ -16,6 +16,7 @@
 #include <exception>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include "base/gelu.h"
 #include "base/internal_softmax.h"
 #include "base/rotary_embedding.h"
@@ -143,8 +144,24 @@ infinilm::runtime::Tensor VideoNSAVisionAttention::forward(infinilm::runtime::Ru
     // Fast path: one varlen flash call covers every window (and every image for
     // the full-attention blocks).  The materialized-score path below issues one
     // GEMM chain per window, which dominates ViT time on Ascend (~20ms/block).
+    // A single full-attention image has cu_seqlens == [0, N] (size 2).  Route it
+    // through flash when materializing [heads, N, N] would exceed the score
+    // budget; small images retain the validated dense path.
     static std::atomic<bool> flash_varlen_ok{true};
-    if (flash_varlen_ok.load() && cu_window_seqlens != nullptr && cu_window_seqlens->size() > 2) {
+    const bool single_attention_segment =
+        cu_window_seqlens != nullptr && cu_window_seqlens->size() == 2;
+    const size_t dtype_bytes =
+        (q_all->dtype() == infinilm::runtime::DataType::kFloat16
+         || q_all->dtype() == infinilm::runtime::DataType::kBFloat16)
+            ? 2u : 4u;
+    const double dense_score_bytes =
+        static_cast<double>(num_heads_) * static_cast<double>(seq_len)
+        * static_cast<double>(seq_len) * static_cast<double>(dtype_bytes);
+    constexpr double kDenseScoreBudgetBytes = 4.0 * 1024.0 * 1024.0 * 1024.0;
+    const bool use_flash_for_dense_budget =
+        single_attention_segment && dense_score_bytes > kDenseScoreBudgetBytes;
+    if (flash_varlen_ok.load() && cu_window_seqlens != nullptr
+        && (cu_window_seqlens->size() > 2 || use_flash_for_dense_budget)) {
         try {
             std::vector<int32_t> cu_host;
             cu_host.reserve(cu_window_seqlens->size());
@@ -170,6 +187,12 @@ infinilm::runtime::Tensor VideoNSAVisionAttention::forward(infinilm::runtime::Ru
             auto flat = attn_out->view({seq_len, hidden_size_});
             return proj_->forward(runtime, flat);
         } catch (const std::exception &e) {
+            if (use_flash_for_dense_budget) {
+                throw std::runtime_error(
+                    "VideoNSA: large single-image vision attention requires varlen "
+                    "flash to avoid the dense score budget; flash failed: "
+                    + std::string(e.what()));
+            }
             flash_varlen_ok.store(false);
             std::fprintf(stderr, "[VNSA] vision varlen flash failed: %s; per-window path\n", e.what());
         }
