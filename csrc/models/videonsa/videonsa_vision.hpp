@@ -30,9 +30,18 @@ public:
     VideoNSAVisionAttention(infinilm::runtime::Runtime &runtime, const nlohmann::json &config,
                             const infinilm::runtime::DataType &dtype);
 
+    // `rotary_cache` is the pre-computed 2D (h,w) rotary table of shape
+    // [num_patches, head_dim] laid out as [cos(rotary_dim/2) | sin(rotary_dim/2)]
+    // and `rotary_positions` its [num_patches] int64 row index (0..N-1). Both are
+    // already permuted into window order by the owning model, so the table row
+    // order matches `hidden_states`. Official Qwen2.5-VL applies this RoPE on
+    // q/k in every vision block; omitting it destroys the spatial ordering of
+    // the visual features (image/video hallucination).
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states,
-                                      const std::vector<int64_t> *cu_window_seqlens = nullptr) const;
+                                      const std::vector<int64_t> *cu_window_seqlens = nullptr,
+                                      const infinilm::runtime::Tensor *rotary_cache = nullptr,
+                                      const infinilm::runtime::Tensor *rotary_positions = nullptr) const;
 
 private:
     size_t hidden_size_;
@@ -65,7 +74,9 @@ public:
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states,
-                                      const std::vector<int64_t> *cu_window_seqlens = nullptr) const;
+                                      const std::vector<int64_t> *cu_window_seqlens = nullptr,
+                                      const infinilm::runtime::Tensor *rotary_cache = nullptr,
+                                      const infinilm::runtime::Tensor *rotary_positions = nullptr) const;
 
 private:
     std::shared_ptr<infinilm::layers::RMSNorm> norm1_;
@@ -114,6 +125,15 @@ private:
     infinilm::runtime::Tensor gather_rows_(infinilm::runtime::Runtime &runtime,
                                            const infinilm::runtime::Tensor &hidden_states,
                                            const std::vector<int64_t> &row_order) const;
+    // Builds the official Qwen2.5-VL vision 2D rotary table for the given grid,
+    // already permuted with `patch_order` (window order): `cache` is
+    // [num_patches, head_dim] f32 laid out as [cos(rotary_dim/2) | sin(rotary_dim/2)]
+    // and `positions` the matching [num_patches] i64 row index.
+    void build_vision_rotary_(infinilm::runtime::Runtime &runtime,
+                              const infinilm::runtime::Tensor &grid_thw,
+                              const std::vector<int64_t> &patch_order,
+                              infinilm::runtime::Tensor *cache,
+                              infinilm::runtime::Tensor *positions) const;
 
     size_t depth_;
     size_t hidden_size_;
@@ -121,6 +141,10 @@ private:
     size_t spatial_merge_size_;
     size_t spatial_merge_unit_;
     size_t window_size_;
+    size_t num_heads_;
+    size_t head_dim_;
+    infinilm::runtime::DataType dtype_;
+    std::vector<float> rotary_inv_freq_;
     std::unordered_set<size_t> fullatt_block_indexes_;
 
     std::shared_ptr<VideoNSAPatchEmbed> patch_embed_;

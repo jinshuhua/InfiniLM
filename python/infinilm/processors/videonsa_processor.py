@@ -1,10 +1,155 @@
+import base64
+import contextlib
+import hashlib
+import mimetypes
 import os
+import sys
+import threading
+import urllib.parse
 
 import torch
 from transformers import AutoConfig, AutoProcessor
 from typing_extensions import override
 
 from .processor import InfinilmProcessor
+
+# VideoNSA benefits from the larger image budget; other models keep their own
+# preprocessing defaults unless the user sets INFINILM_VIDEONSA_IMAGE_MAX_PIXELS.
+_DEFAULT_IMAGE_MAX_PIXELS = "2000000"
+
+# ---------------------------------------------------------------------------
+# Media input compatibility.
+#
+# OpenAI-compatible clients may inline media as
+# `data:video/mp4;base64,...` / `data:image/png;base64,...` URLs. The HF
+# processor expects paths/URLs/PIL objects, so these inputs are materialized
+# into temporary files first. Two narrow compatibility shims are also needed
+# for the pinned transformers/av stack:
+#   * `av.open` without the `metadata_errors` kwarg (not present in av<=19.x)
+#   * the opencv backend for `load_video` (other backends are unavailable in
+#     some containers), unless the caller explicitly asks for another backend.
+# ---------------------------------------------------------------------------
+
+
+def _mm_tmpdir() -> str:
+    path = os.getenv("INFINILM_VIDEONSA_MM_TMPDIR") or "/dev/shm/qy_mm"
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        path = os.path.join("/tmp", "qy_mm")
+        os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _materialize_mm_url(url):
+    """Decode a ``data:`` URL into a temp file and return its path."""
+    if not isinstance(url, str) or not url.startswith("data:"):
+        return url
+    try:
+        header, _, payload = url.partition(",")
+        meta = header[len("data:"):]
+        mime = meta.split(";")[0] or "application/octet-stream"
+        if ";base64" in meta:
+            raw = base64.b64decode(payload)
+        else:
+            raw = urllib.parse.unquote_to_bytes(payload)
+    except Exception:
+        return url
+    ext = mimetypes.guess_extension(mime)
+    if ext is None or ext in (".jpe", ".jpeg"):
+        ext = ".jpg" if mime.startswith("image/") else ".mp4" if mime.startswith("video/") else ".bin"
+    digest = hashlib.sha1(raw).hexdigest()[:16]
+    path = os.path.join(_mm_tmpdir(), f"mm_{digest}{ext}")
+    if not os.path.exists(path):
+        tmp = f"{path}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "wb") as handle:
+                handle.write(raw)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+    return path
+
+
+_MEDIA_COMPAT_LOCK = threading.RLock()
+
+
+def _install_av_open_compat():
+    try:
+        import av
+    except Exception:
+        return None
+    original = getattr(av, "open", None)
+    if original is None:
+        return None
+
+    def open_without_metadata_errors(*args, **kwargs):
+        kwargs.pop("metadata_errors", None)
+        return original(*args, **kwargs)
+
+    av.open = open_without_metadata_errors
+    return lambda: setattr(av, "open", original)
+
+
+def _install_load_video_opencv_compat():
+    try:
+        import transformers.video_processing_utils as video_utils
+    except Exception:
+        return None
+    original = getattr(video_utils, "load_video", None)
+    if original is None:
+        return None
+
+    def load_video(video, *args, **kwargs):
+        kwargs.setdefault("backend", "opencv")
+        try:
+            return original(video, *args, **kwargs)
+        except TypeError:
+            kwargs.pop("backend", None)
+            return original(video, *args, **kwargs)
+
+    rebound = []
+    for module in list(sys.modules.values()):
+        try:
+            if module is not None and getattr(module, "load_video", None) is original:
+                setattr(module, "load_video", load_video)
+                rebound.append(module)
+        except Exception:
+            continue
+    video_utils.load_video = load_video
+
+    def restore():
+        for module in reversed(rebound):
+            try:
+                setattr(module, "load_video", original)
+            except Exception:
+                pass
+        video_utils.load_video = original
+
+    return restore
+
+
+@contextlib.contextmanager
+def _media_compat():
+    """Keep the av/load_video shims scoped to VideoNSA preprocessing calls."""
+    with _MEDIA_COMPAT_LOCK:
+        restores = []
+        try:
+            for install in (
+                _install_av_open_compat,
+                _install_load_video_opencv_compat,
+            ):
+                restore = install()
+                if restore is not None:
+                    restores.append(restore)
+            yield
+        finally:
+            for restore in reversed(restores):
+                restore()
 
 
 def decode_video_frames(video_path, num_frames=None):
@@ -80,7 +225,9 @@ class VideoNSAProcessor(InfinilmProcessor):
 
     def _configure_media_processors_from_env(self):
         image_processor = getattr(self.processor, "image_processor", None)
-        image_max_pixels = os.getenv("INFINILM_VIDEONSA_IMAGE_MAX_PIXELS")
+        image_max_pixels = os.getenv(
+            "INFINILM_VIDEONSA_IMAGE_MAX_PIXELS", _DEFAULT_IMAGE_MAX_PIXELS
+        )
         image_min_pixels = os.getenv("INFINILM_VIDEONSA_IMAGE_MIN_PIXELS")
         if image_processor is not None and image_max_pixels:
             value = int(image_max_pixels)
@@ -126,9 +273,19 @@ class VideoNSAProcessor(InfinilmProcessor):
                 if typ == "text":
                     items.append({"type": "text", "text": item.get("text", "")})
                 elif typ == "image_url":
-                    items.append({"type": "image", "image": item["image_url"]["url"]})
+                    items.append(
+                        {
+                            "type": "image",
+                            "image": _materialize_mm_url(item["image_url"]["url"]),
+                        }
+                    )
                 elif typ == "video_url":
-                    items.append({"type": "video", "video": item["video_url"]["url"]})
+                    items.append(
+                        {
+                            "type": "video",
+                            "video": _materialize_mm_url(item["video_url"]["url"]),
+                        }
+                    )
                 else:
                     raise NotImplementedError(
                         f"Unsupported VideoNSA content type: {typ}"
@@ -146,14 +303,25 @@ class VideoNSAProcessor(InfinilmProcessor):
         return_tensors: str = None,
         **kwargs,
     ) -> dict:
-        results = self.processor(
-            text=prompt,
-            images=images or None,
-            videos=videos or None,
-            return_tensors=return_tensors,
-            return_mm_token_type_ids=False,
-            **kwargs,
-        )
+        def _prepare_media(media):
+            if media is None:
+                return None
+            if isinstance(media, (list, tuple)):
+                if not media:
+                    return None
+                return [_materialize_mm_url(item) for item in media]
+            return _materialize_mm_url(media)
+
+        compat = _media_compat() if videos else contextlib.nullcontext()
+        with compat:
+            results = self.processor(
+                text=prompt,
+                images=_prepare_media(images),
+                videos=_prepare_media(videos),
+                return_tensors=return_tensors,
+                return_mm_token_type_ids=False,
+                **kwargs,
+            )
         input_ids = results["input_ids"]
         bounds = []
         for row in input_ids:
@@ -447,14 +615,49 @@ class VideoNSAProcessor(InfinilmProcessor):
                                 infinicore.from_torch(bound)
                             )
                             mm_data.setdefault("image_req_ids", []).append(req_id)
-                            if pixel_values_videos is not None:
-                                for start, end in bound.squeeze(0).tolist():
-                                    if end > start:
-                                        packed_start = seq_offsets[-2] + int(start)
-                                        packed_end = seq_offsets[-2] + int(end)
+                            # Mixed NSA applies to every vision row. Images use
+                            # NSA by default; VIDEONSA_IMAGE_NSA=0 forces the
+                            # dense path.
+                            if (
+                                pixel_values_videos is not None
+                                or os.environ.get("VIDEONSA_IMAGE_NSA", "1") == "1"
+                            ):
+                                # Vision tokens are identified by mrope position
+                                # inequality (~(t == h == w)), matching the
+                                # official mask; raw image bounds would classify
+                                # the top-left patch as text.
+                                base = seq_offsets[-2]
+                                n = min(
+                                    compute_len,
+                                    len(prompt_positions[0]) - num_cached,
+                                )
+                                flags = [
+                                    not (
+                                        int(prompt_positions[0][num_cached + i])
+                                        == int(prompt_positions[1][num_cached + i])
+                                        == int(prompt_positions[2][num_cached + i])
+                                    )
+                                    for i in range(max(0, n))
+                                ]
+                                i = 0
+                                n = len(flags)
+                                while i < n:
+                                    if flags[i]:
+                                        j = i + 1
+                                        while j < n and flags[j]:
+                                            j += 1
                                         mm_data.setdefault(
                                             "visual_token_ranges", []
-                                        ).extend([packed_start, packed_end])
+                                        ).extend([base + i, base + j])
+                                        if os.environ.get("INFINILM_MM_DEBUG") == "1":
+                                            print(
+                                                f"[MMDBG] vis_range=[{base+i},{base+j}) "
+                                                f"offset={base} prompt_len={len(req_tokens)}",
+                                                flush=True,
+                                            )
+                                        i = j
+                                    else:
+                                        i += 1
             else:
                 seq_len = req.get_total_length()
                 last_token = (
@@ -466,7 +669,9 @@ class VideoNSAProcessor(InfinilmProcessor):
                 seq_lens.append(seq_len)
                 current_offset += 1
                 seq_offsets.append(current_offset)
-                cached_lens.append(num_cached)
+                # Static decode caches occupy [0, total_len-1]; the single
+                # fed token sits at the last position (total = past + 1).
+                cached_lens.append(seq_len - 1)
                 mrope_delta = self._mrope_delta(
                     req.prompt_token_ids, req.processed_inputs
                 )
@@ -490,6 +695,10 @@ class VideoNSAProcessor(InfinilmProcessor):
             block_tables.append(padded_block_table)
             cu_seqlens.append(cu_seqlens[-1] + seq_lens[-1])
 
+        has_blocks = any(
+            bool(req.block_table) for req in scheduler_output.scheduled_requests
+        )
+
         return {
             "input_ids": infinicore.from_list([tokens], dtype=infinicore.int64),
             "position_ids": infinicore.from_list(position_axes, dtype=infinicore.int64),
@@ -499,8 +708,18 @@ class VideoNSAProcessor(InfinilmProcessor):
             "total_kv_lengths": infinicore.from_list(seq_lens, dtype=infinicore.int32),
             "input_offsets": infinicore.from_list(seq_offsets, dtype=infinicore.int32),
             "cu_seqlens": infinicore.from_list(cu_seqlens, dtype=infinicore.int32),
-            "block_tables": infinicore.from_list(block_tables, dtype=infinicore.int32),
-            "slot_mapping": infinicore.from_list(slot_mapping, dtype=infinicore.int64),
+            # Static-cache decode has no block table; passing the padded
+            # sentinel table (-1) would be mistaken for a KV cache row index.
+            "block_tables": (
+                None
+                if (not scheduler_output.is_prefill and not has_blocks)
+                else infinicore.from_list(block_tables, dtype=infinicore.int32)
+            ),
+            "slot_mapping": (
+                None
+                if (not scheduler_output.is_prefill and not has_blocks)
+                else infinicore.from_list(slot_mapping, dtype=infinicore.int64)
+            ),
             "temperature": temperature,
             "top_k": top_k,
             "top_p": top_p,

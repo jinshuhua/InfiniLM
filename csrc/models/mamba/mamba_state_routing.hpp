@@ -15,6 +15,11 @@ struct Plan {
     size_t length{};
     bool reshape_packed{false};
     bool indexed{false};
+    // When decode reads and writes the same contiguous state rows, the mixer
+    // can address that slice of the state pool directly and skip per-layer
+    // gather/commit copies.
+    bool direct{false};
+    size_t base{};
     std::vector<size_t> initial;
     std::vector<size_t> final;
 };
@@ -84,6 +89,20 @@ inline Plan make_plan(size_t batch, size_t length, size_t pool,
             if (plan.final[i] == plan.final[j]) {
                 throw std::invalid_argument("Mamba final state indices must be unique");
             }
+        }
+    }
+    if (plan.requests && plan.initial == plan.final) {
+        bool contiguous = true;
+        for (size_t i = 0; i < plan.requests; ++i) {
+            if (plan.initial[i] != plan.initial[0] + i) {
+                contiguous = false;
+                break;
+            }
+        }
+        if (contiguous) {
+            plan.direct = true;
+            plan.base = plan.initial[0];
+            plan.indexed = false;
         }
     }
     return plan;

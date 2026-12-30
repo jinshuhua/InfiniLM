@@ -4,9 +4,11 @@
 #include "runtime/utils.hpp"
 
 #include "../execution/submit.hpp"
+#include <base/cast.h>
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <stdexcept>
@@ -44,6 +46,39 @@ void sample_request_token(
         // Provider Argmax supports the common one-dimensional reduction. Keep
         // each result scalar (including B=1), matching a full-row reduction.
         auto flat_indices = indices->view({num_rows});
+        static const bool batch_argmax_2d = [] {
+            const char* value = std::getenv("INFINILM_BATCH_ARGMAX_2D");
+            return value != nullptr && value[0] == '1';
+        }();
+        if (batch_argmax_2d && batched && num_rows > 1 &&
+            logits->is_contiguous() && flat_indices->is_contiguous()) {
+            execution::submit<infini::ops::Argmax>(
+                runtime, execution::RecordingPolicy::AllowHostReplay,
+                infini::ops::Argmax::DefaultConfig(device_type),
+                logits, std::optional<int64_t>{1}, false, flat_indices);
+            return;
+        }
+        static const bool batch_cast_argmax = [] {
+            const char* value = std::getenv("INFINILM_BATCH_CAST_ARGMAX");
+            return value != nullptr && value[0] == '1';
+        }();
+        if (batch_cast_argmax && batched && num_rows > 1 &&
+            dtype == DataType::kBFloat16 && logits->is_contiguous() &&
+            flat_indices->is_contiguous()) {
+            auto cast_logits = Tensor::empty(runtime, logits->shape(), DataType::kFloat32);
+            execution::submit<infini::ops::Cast>(
+                runtime, execution::RecordingPolicy::AllowHostReplay,
+                infini::ops::Cast::DefaultConfig(device_type), logits, cast_logits);
+            for (size_t row = 0; row < num_rows; ++row) {
+                auto row_logits = cast_logits->narrow({{0, row, 1}})->view({logits->size(1)});
+                auto row_index = flat_indices->narrow({{0, row, 1}})->view({});
+                execution::submit<infini::ops::Argmax>(
+                    runtime, execution::RecordingPolicy::AllowHostReplay,
+                    infini::ops::Argmax::DefaultConfig(device_type),
+                    row_logits, std::optional<int64_t>{}, false, row_index);
+            }
+            return;
+        }
         for (size_t row = 0; row < num_rows; ++row) {
             auto row_logits = batched
                                 ? logits->narrow({{0, row, 1}})->view({logits->size(1)})

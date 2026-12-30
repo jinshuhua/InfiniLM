@@ -8,7 +8,7 @@ namespace infinilm::models::videonsa {
 
 using VideoNSAMLP = infinilm::layers::MLP;
 using VideoNSADecoderLayer = infinilm::layers::causal_lm_templates::TextDecoderLayer<VideoNSAAttention, VideoNSAMLP>;
-using VideoNSATextModel = infinilm::layers::causal_lm_templates::TextModel<VideoNSADecoderLayer>;
+using VideoNSATextModel = infinilm::layers::causal_lm_templates::TextModel<VideoNSADecoderLayer, true>;
 
 class VideoNSAForConditionalGeneration : public InfinilmModel {
 public:
@@ -21,6 +21,9 @@ public:
     Output forward(const Input &input, global_state::ForwardContext &forward_context) const override;
     void prepare_paged_owner(global_state::ForwardContext &) const override;
     void finish_paged_owner(bool) const override;
+    bool supports_kv_only_prepare() const override {
+        return model_ != nullptr && VideoNSATextModel::kv_only_prepare;
+    }
     void invalidate_paged_owner() const noexcept override;
     void reset_cache(const cache::CacheConfig *cache_config,
                      global_state::ForwardContext &forward_context,
@@ -33,9 +36,16 @@ protected:
                             const infinilm::runtime::Tensor &vision_hidden,
                             const infinilm::runtime::Tensor &image_bound) const;
 
+    // For serving, compute logits only for the last token of each request in a
+    // packed prefill; `rank_worker` recognizes this last-token-only layout.
+    infinilm::runtime::Tensor select_logits_input(infinilm::runtime::Runtime &runtime,
+                                                  const Input &input,
+                                                  const infinilm::runtime::Tensor &hidden_states) const;
+
     std::shared_ptr<VideoNSATextModel> model_;
     std::shared_ptr<VideoNSAVisionModel> visual_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> lm_head_;
+    infinilm::runtime::Tensor last_token_shift_;
 };
 
 std::shared_ptr<infinilm::config::ModelConfig> create_videonsa_model_config(std::shared_ptr<infinilm::config::ModelConfig> model_config);

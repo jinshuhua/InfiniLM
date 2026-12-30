@@ -1,13 +1,28 @@
 #pragma once
 #include "nsa_serial_lane.hpp"
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #include "../../layers/attention/attention.hpp"
 #include <array>
+#include <memory>
+
+namespace infinilm::models::videonsa {
+
+// Opt-in full-NSA accuracy mode (official semantics otherwise).  Strictly "1".
+inline bool nsa_accuracy_fix_enabled() {
+    const char *value = std::getenv("VIDEONSA_NSA_GATE_FIX");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+} // namespace infinilm::models::videonsa
 
 #include <optional>
 
 namespace infinilm::models::videonsa {
+
+struct VideoNSARopeCache;
 
 class VideoNSAAttention : public infinilm::layers::attention::Attention {
 public:
@@ -31,13 +46,19 @@ protected:
 
     mutable std::optional<infinilm::runtime::Tensor> nsa_k_cmp_cache_;
     mutable std::optional<infinilm::runtime::Tensor> nsa_v_cmp_cache_;
+    mutable std::optional<infinilm::runtime::Tensor> nsa_vis_k_cache_;
+    mutable std::optional<infinilm::runtime::Tensor> nsa_vis_v_cache_;
     mutable nsa_serial::Lane nsa_lane_;
     mutable std::optional<infinilm::runtime::Tensor> nsa_raw_lease_;
     mutable std::uint64_t nsa_backing_epoch_{0}, nsa_compressed_generation_{0}, nsa_prepared_invocation_{0};
     mutable bool nsa_prepared_tail_{false}, nsa_update_last_only_{false};
+    mutable bool nsa_vis_present_{false};
+    mutable bool nsa_trim_done_{false};
     std::shared_ptr<infinilm::runtime::Runtime> mrope_cache_runtime_owner_;
+    std::shared_ptr<VideoNSARopeCache> rope_cache_;
     mutable std::optional<infinilm::runtime::Tensor> mrope_sin_cache_;
     mutable std::optional<infinilm::runtime::Tensor> mrope_cos_cache_;
+    mutable std::optional<infinilm::runtime::Tensor> rope_cos_sin_;
     std::array<int, 3> mrope_section_ = {0, 0, 0};
     size_t mrope_rotary_dim_ = 0;
     bool mrope_interleaved_ = false;

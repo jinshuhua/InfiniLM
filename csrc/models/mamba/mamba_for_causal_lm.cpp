@@ -3,19 +3,29 @@
 #include "../../layers/linear/dense.hpp"
 #include "../../weights/weights.hpp"
 #include "../models_registry.hpp"
-#include "base/mamba_selective_scan.h"
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
+#include "base/causal_conv1d.h"
 
 namespace infinilm::models::mamba {
 
 namespace {
+inline bool ascend_910c_enabled() {
+    static const bool enabled = []() {
+        const char *value = std::getenv("INFINILM_ASCEND_910C");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
 template <class Owner>
 void safe_metadata_d2h(Owner &owner, void *dst, const void *src, size_t bytes) {
     try {
@@ -73,7 +83,17 @@ void validate_pools(infinilm::runtime::Runtime &runtime,
     for (size_t i = 0; i < layers; ++i) {
         const auto &conv = context.kv_cache_vec[2 * i];
         const auto &scan = context.kv_cache_vec[2 * i + 1];
-        if (!conv || !scan || conv->device() != runtime.device() || scan->device() != runtime.device() || conv->ndim() != 3 || scan->ndim() != 3 || !conv->is_contiguous() || !scan->is_contiguous() || conv->dtype() != dtype || scan->dtype() != infinilm::runtime::DataType::kFloat32 || conv->size(1) != channels || conv->size(2) != history || scan->size(1) != channels || scan->size(2) != states || conv->size(0) != scan->size(0) || conv->size(0) != context.kv_cache_vec[0]->size(0)) {
+        const bool channels_last = ascend_910c_enabled() &&
+            runtime.device().type() == infinilm::runtime::Device::Type::kAscend;
+        if (!conv || !scan) {
+            throw std::invalid_argument("Mamba paired state pools have incompatible layout/device/dtype");
+        }
+        const bool shapes_ok = channels_last
+            ? (conv->size(1) == history && conv->size(2) == channels &&
+               scan->size(1) == states && scan->size(2) == channels)
+            : (conv->size(1) == channels && conv->size(2) == history &&
+               scan->size(1) == channels && scan->size(2) == states);
+        if (conv->device() != runtime.device() || scan->device() != runtime.device() || conv->ndim() != 3 || scan->ndim() != 3 || !conv->is_contiguous() || !scan->is_contiguous() || conv->dtype() != dtype || scan->dtype() != infinilm::runtime::DataType::kFloat32 || !shapes_ok || conv->size(0) != scan->size(0) || conv->size(0) != context.kv_cache_vec[0]->size(0)) {
             throw std::invalid_argument("Mamba paired state pools have incompatible layout/device/dtype");
         }
     }
@@ -253,19 +273,28 @@ MambaMixer::MambaMixer(infinilm::runtime::Runtime &runtime,
 
 infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &hidden_states,
                                               const global_state::ForwardContext &forward_context,
-                                              const state_routing::Plan *route) const {
+                                              const state_routing::Plan *route,
+                                              size_t state_base) const {
     if (!forward_context.runtime) {
         throw std::runtime_error("Mamba: explicit forward requires a Runtime");
     }
     auto &runtime = *forward_context.runtime;
     runtime.assertOwnerThread();
+    const bool channels_last = ascend_910c_enabled() &&
+        runtime.device().type() == infinilm::runtime::Device::Type::kAscend;
     if (route && runtime.isGraphRecording()) {
         throw std::invalid_argument("Mamba indexed routing requires eager execution");
     }
     auto x_mut = const_cast<infinilm::runtime::Tensor &>(hidden_states);
     auto projected = in_proj_->forward(runtime, x_mut);
-    auto x = projected->narrow({{2, 0, intermediate_size_}})->contiguous(runtime);
-    auto gate = projected->narrow({{2, intermediate_size_, intermediate_size_}})->contiguous(runtime);
+    // On 910C x/gate stay strided views of projected [B,T,2C]; other targets
+    // keep the upstream contiguous copies so their op contracts are unchanged.
+    auto x = projected->narrow({{2, 0, intermediate_size_}});
+    auto gate = projected->narrow({{2, intermediate_size_, intermediate_size_}});
+    if (!channels_last) {
+        x = x->contiguous(runtime);
+        gate = gate->contiguous(runtime);
+    }
 
     const auto &cache_vec = forward_context.kv_cache_vec;
     const size_t conv_idx = layer_idx_ * 2;
@@ -280,19 +309,32 @@ infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &h
     if (route) {
         // Snapshot BOTH pools before either stage commits: cycles and repeated
         // initial slots must read the start-of-layer state, not earlier writes.
-        conv_state = infinilm::runtime::Tensor::empty(runtime, {route->requests, intermediate_size_, conv_kernel_ - 1}, conv_pool->dtype());
-        ssm_state = infinilm::runtime::Tensor::empty(runtime, {route->requests, intermediate_size_, state_size_}, infinilm::runtime::DataType::kFloat32);
+        conv_state = infinilm::runtime::Tensor::empty(
+            runtime,
+            channels_last
+                ? infinilm::runtime::Shape{route->requests, conv_kernel_ - 1, intermediate_size_}
+                : infinilm::runtime::Shape{route->requests, intermediate_size_, conv_kernel_ - 1},
+            conv_pool->dtype());
+        ssm_state = infinilm::runtime::Tensor::empty(
+            runtime,
+            channels_last
+                ? infinilm::runtime::Shape{route->requests, state_size_, intermediate_size_}
+                : infinilm::runtime::Shape{route->requests, intermediate_size_, state_size_},
+            infinilm::runtime::DataType::kFloat32);
         state_routing::gather(*route, [&](size_t request, size_t slot) {
             copy_state_row(runtime, conv_state->narrow({{0, request, 1}}), conv_pool->narrow({{0, slot, 1}}));
             copy_state_row(runtime, ssm_state->narrow({{0, request, 1}}), ssm_pool->narrow({{0, slot, 1}}));
         });
     } else {
         const auto requests = hidden_states->size(0);
-        if (!conv_pool || !ssm_pool || conv_pool->size(0) < requests || ssm_pool->size(0) < requests) {
+        if (!conv_pool || !ssm_pool ||
+            state_base > conv_pool->size(0) || state_base > ssm_pool->size(0) ||
+            conv_pool->size(0) - state_base < requests ||
+            ssm_pool->size(0) - state_base < requests) {
             throw std::invalid_argument("Mamba prefix state pool too small");
         }
-        conv_state = conv_pool->narrow({{0, 0, requests}});
-        ssm_state = ssm_pool->narrow({{0, 0, requests}});
+        conv_state = conv_pool->narrow({{0, state_base, requests}});
+        ssm_state = ssm_pool->narrow({{0, state_base, requests}});
     }
 
     auto conv_out = infinilm::runtime::Tensor::empty(runtime, x->shape(), x->dtype());
@@ -318,11 +360,14 @@ infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &h
             copy_state_row(runtime, conv_pool->narrow({{0, slot, 1}}), conv_state->narrow({{0, request, 1}}));
         });
     }
-    auto activated = infinilm::runtime::Tensor::empty(runtime, conv_out->shape(), conv_out->dtype());
-    infinilm::execution::submit<infini::ops::Silu>(
-        runtime, infini::ops::Silu::DefaultConfig(runtime.device().type()), conv_out, activated);
-    conv_out = activated;
-
+    // On 910C CausalConv1d applies SiLU internally; otherwise keep upstream
+    // explicit activation so other platforms/Ascend series are unchanged.
+    if (!channels_last) {
+        auto activated = infinilm::runtime::Tensor::empty(runtime, conv_out->shape(), conv_out->dtype());
+        infinilm::execution::submit<infini::ops::Silu>(
+            runtime, infini::ops::Silu::DefaultConfig(runtime.device().type()), conv_out, activated);
+        conv_out = activated;
+    }
     auto ssm_params_in = conv_out;
     auto ssm_params = x_proj_->forward(runtime, ssm_params_in);
     auto time_step = ssm_params->narrow({{2, 0, time_step_rank_}})->contiguous(runtime);
@@ -376,7 +421,8 @@ MambaBlock::MambaBlock(infinilm::runtime::Runtime &runtime,
 
 infinilm::runtime::Tensor MambaBlock::forward(const infinilm::runtime::Tensor &hidden_states,
                                               const global_state::ForwardContext &forward_context,
-                                              const state_routing::Plan *route) const {
+                                              const state_routing::Plan *route,
+                                              size_t state_base) const {
     if (!forward_context.runtime) {
         throw std::runtime_error("Mamba: explicit forward requires a Runtime");
     }
@@ -384,12 +430,32 @@ infinilm::runtime::Tensor MambaBlock::forward(const infinilm::runtime::Tensor &h
     runtime.assertOwnerThread();
     auto residual = hidden_states;
     auto x = norm_->forward(runtime, hidden_states);
-    x = mixer_->forward(x, forward_context, route);
+    x = mixer_->forward(x, forward_context, route, state_base);
     auto ops_output = infinilm::runtime::Tensor::empty(runtime, x->shape(), x->dtype());
     infinilm::execution::submit<infini::ops::Add>(
         runtime, infini::ops::Add::DefaultConfig(runtime.device().type()), x, residual, ops_output);
     INFINILM_TRACE_OP(Add, ops_output);
     return ops_output;
+}
+
+infinilm::runtime::Tensor MambaBlock::norm_forward(infinilm::runtime::Runtime &runtime,
+                                                   const infinilm::runtime::Tensor &x) const {
+    return norm_->forward(runtime, x);
+}
+
+infinilm::runtime::Tensor MambaBlock::mixer_forward(infinilm::runtime::Runtime &runtime,
+                                                    const infinilm::runtime::Tensor &normed,
+                                                    const global_state::ForwardContext &forward_context,
+                                                    const state_routing::Plan *route,
+                                                    size_t state_base) const {
+    return mixer_->forward(normed, forward_context, route, state_base);
+}
+
+void MambaBlock::add_norm_inplace(infinilm::runtime::Runtime &runtime,
+                                  infinilm::runtime::Tensor &x,
+                                  infinilm::runtime::Tensor &residual) const {
+    // residual += x; x = RMSNorm(residual)
+    norm_->forward_inplace(runtime, x, residual);
 }
 
 MambaModel::MambaModel(infinilm::runtime::Runtime &runtime,
@@ -432,6 +498,8 @@ infinilm::runtime::Tensor MambaModel::forward(const infinilm::InfinilmModel::Inp
     }
     auto &runtime = *forward_context.runtime;
     runtime.assertOwnerThread();
+    const bool channels_last = ascend_910c_enabled() &&
+        runtime.device().type() == infinilm::runtime::Device::Type::kAscend;
     auto input_ids = input.input_ids.value();
     if (input_ids->shape().size() == 1) {
         input_ids = input_ids->view({1, input_ids->shape()[0]});
@@ -456,18 +524,44 @@ infinilm::runtime::Tensor MambaModel::forward(const infinilm::InfinilmModel::Inp
                                         read_metadata(runtime, metadata.final_state_indices));
     }
     const auto requests = plan ? plan->requests : input_ids->size(0);
-    if (!forward_context.kv_cache_vec.empty() && requests > forward_context.kv_cache_vec[0]->size(0)) {
-        throw std::invalid_argument("Mamba prefix state pool too small");
+    const size_t state_base = plan && plan->direct ? plan->base : 0;
+    if (!forward_context.kv_cache_vec.empty()) {
+        const auto pool_size = forward_context.kv_cache_vec[0]->size(0);
+        if (requests > pool_size || state_base > pool_size || pool_size - state_base < requests) {
+            throw std::invalid_argument("Mamba prefix state pool too small");
+        }
     }
     auto hidden_states = embeddings_->forward(runtime, input_ids);
     if (plan && plan->reshape_packed) {
         hidden_states = hidden_states->view({plan->requests, plan->length, hidden_states->size(2)});
     }
     const auto *route = plan && plan->indexed ? &*plan : nullptr;
-    for (const auto &layer : layers_) {
-        hidden_states = layer->forward(hidden_states, forward_context, route);
+    if (!channels_last) {
+        for (const auto &layer : layers_) {
+            hidden_states = layer->forward(hidden_states, forward_context, route, state_base);
+        }
+        hidden_states = norm_f_->forward(runtime, hidden_states);
+    } else if (layers_.empty()) {
+        hidden_states = norm_f_->forward(runtime, hidden_states);
+    } else {
+        // Pre-norm residual stream with the per-block Add fused into the next
+        // block's RMSNorm (FusedAddRmsNorm): one dispatch instead of add+norm.
+        //   t_i = norm_i(r_i);  m_i = mixer_i(t_i);  r_{i+1} = r_i + m_i
+        auto residual = hidden_states;
+        auto normed = layers_.front()->norm_forward(runtime, residual);
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            auto mx = layers_[i]->mixer_forward(runtime, normed, forward_context, route, state_base);
+            if (i + 1 < layers_.size()) {
+                // residual += mx; mx = norm_{i+1}(residual)
+                layers_[i + 1]->add_norm_inplace(runtime, mx, residual);
+            } else {
+                // residual += mx; mx = norm_f(residual)
+                norm_f_->forward_inplace(runtime, mx, residual);
+            }
+            normed = std::move(mx);
+        }
+        hidden_states = std::move(normed);
     }
-    hidden_states = norm_f_->forward(runtime, hidden_states);
     if (plan && plan->reshape_packed) {
         hidden_states = hidden_states->view({1, input_ids->size(1), hidden_states->size(2)});
     }
@@ -525,6 +619,8 @@ void MambaForCausalLM::reset_cache(
     }
     auto &runtime = *forward_context.runtime;
     cache::validate_cache_runtime(runtime, rank_info);
+    const bool channels_last = ascend_910c_enabled() &&
+        runtime.device().type() == infinilm::runtime::Device::Type::kAscend;
     cache_config_ = cache_config->unique_copy();
     auto &cache_vec = forward_context.kv_cache_vec;
     cache_vec.clear();
@@ -543,7 +639,12 @@ void MambaForCausalLM::reset_cache(
     infinilm::runtime::Tensor conv_state, ssm_state;
     try {
         for (size_t i = 0; i < num_layers; ++i) {
-            conv_state = infinilm::runtime::Tensor::empty(runtime, {max_batch_size, intermediate, conv_kernel - 1}, dtype);
+            conv_state = infinilm::runtime::Tensor::empty(
+                runtime,
+                channels_last
+                    ? infinilm::runtime::Shape{max_batch_size, conv_kernel - 1, intermediate}
+                    : infinilm::runtime::Shape{max_batch_size, intermediate, conv_kernel - 1},
+                dtype);
             if (conv_state->is_contiguous() && !runtime.isGraphRecording()) {
                 if (!infini::ops::Fill::valid_output(infinilm::execution::detail::view(conv_state))) {
                     throw std::invalid_argument("zero-fill output layout or storage is invalid");
@@ -556,7 +657,12 @@ void MambaForCausalLM::reset_cache(
             }
             INFINILM_TRACE_OP(Zeros, conv_state);
             cache_vec.push_back(conv_state);
-            ssm_state = infinilm::runtime::Tensor::empty(runtime, {max_batch_size, intermediate, state_size}, infinilm::runtime::DataType::kFloat32);
+            ssm_state = infinilm::runtime::Tensor::empty(
+                runtime,
+                channels_last
+                    ? infinilm::runtime::Shape{max_batch_size, state_size, intermediate}
+                    : infinilm::runtime::Shape{max_batch_size, intermediate, state_size},
+                infinilm::runtime::DataType::kFloat32);
             if (ssm_state->is_contiguous() && !runtime.isGraphRecording()) {
                 if (!infini::ops::Fill::valid_output(infinilm::execution::detail::view(ssm_state))) {
                     throw std::invalid_argument("zero-fill output layout or storage is invalid");

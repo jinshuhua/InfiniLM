@@ -7,6 +7,21 @@ from typing import List, Union
 from PIL import Image
 
 
+def _image_to_rgb(image: Image.Image) -> Image.Image:
+    """Convert an image to RGB, compositing transparent pixels on white.
+
+    Plain ``convert("RGB")`` drops the alpha channel and turns a transparent
+    background black, which changes the model input for RGBA images such as
+    the dice test.  Match the normal white-background presentation explicitly.
+    """
+    if image.mode in ("RGBA", "LA") or "transparency" in image.info:
+        rgba = image.convert("RGBA")
+        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        background.alpha_composite(rgba)
+        return background.convert("RGB")
+    return image.convert("RGB")
+
+
 def _load_image(image_url):
     if isinstance(image_url, str) and image_url.startswith("data:image/"):
         try:
@@ -20,9 +35,9 @@ def _load_image(image_url):
             raise ValueError("Invalid base64 image data.") from exc
 
         image_id = f"data:image:{hashlib.sha256(image_data).hexdigest()}"
-        return Image.open(BytesIO(image_data)).convert("RGB"), image_id
+        return _image_to_rgb(Image.open(BytesIO(image_data))), image_id
 
-    return Image.open(image_url).convert("RGB"), image_url
+    return _image_to_rgb(Image.open(image_url)), image_url
 
 
 def has_multimodal_inputs(messages: Union[List[dict], dict]) -> bool:

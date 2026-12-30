@@ -164,6 +164,13 @@ Tensor TensorImpl::view(const Shape &new_shape) const {
             incompatible_view_message(meta_.shape, meta_.strides, new_shape));
     }
 
+    // A view that does not change shape is a no-op for layout purposes. This
+    // shortcut also covers very large tensors (e.g. wide vision-MLP patches)
+    // where splitting and re-merging dimensions is unnecessary.
+    if (new_shape == meta_.shape) {
+        return this->as_strided(new_shape, meta_.strides);
+    }
+
     // Empty tensors have no dimensions to split; scalars have no merged
     // dimensions. Both still share the original Memory and byte offset.
     if (numel == 0 || meta_.shape.empty()) {

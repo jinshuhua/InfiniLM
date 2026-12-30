@@ -12,6 +12,15 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Optional
 
+# libinfiniops links libtorch/libtorch_npu; import them first so the NPU
+# device is registered before the engine creates external streams.  On
+# non-Ascend hosts torch_npu is absent and must not break the server import.
+import torch  # noqa: F401
+try:
+    import torch_npu  # noqa: F401
+except ImportError:
+    torch_npu = None  # type: ignore[assignment]
+
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -334,6 +343,44 @@ class InferenceServer:
                     return response
                 return JSONResponse(content=response)
 
+        # OpenAI-compatible text completions (no chat template) for models such
+        # as mamba-1.4b and for clients that call /v1/completions directly.
+        @app.post("/completions")
+        @app.post("/v1/completions")
+        async def completions(request: Request):
+            try:
+                data = await request.json()
+            except Exception as e:
+                logger.error(f"Failed to parse request JSON: {e}")
+                return JSONResponse(content={"error": "Invalid JSON"}, status_code=400)
+
+            if not isinstance(data, dict):
+                return JSONResponse(
+                    content={"error": "Request must be an object"}, status_code=400
+                )
+
+            try:
+                self._completion_prompt_kwargs(data)
+                self._build_sampling_params(data)
+            except (ValueError, TypeError) as e:
+                return JSONResponse(
+                    content={
+                        "error": {"message": str(e), "type": "invalid_request_error"}
+                    },
+                    status_code=400,
+                )
+
+            request_id = f"cmpl-{uuid.uuid4().hex}"
+            if data.get("stream", False):
+                return StreamingResponse(
+                    self._stream_completion(request_id, data, request),
+                    media_type="text/event-stream",
+                )
+            response = await self._completion(request_id, data, request)
+            if isinstance(response, JSONResponse):
+                return response
+            return JSONResponse(content=response)
+
         @app.get("/health")
         async def health():
             # Expose engine health so babysitter/registry can treat backend as unhealthy.
@@ -457,6 +504,7 @@ class InferenceServer:
             messages = data.get("messages", [])
             sampling_params = self._build_sampling_params(data)
 
+            _t_prep = time.time()
             req = self.engine.add_chat_request(
                 messages=messages,
                 sampling_params=sampling_params,
@@ -465,6 +513,8 @@ class InferenceServer:
                 add_generation_prompt=bool(data.get("add_generation_prompt", True)),
                 chat_template_kwargs=data.get("chat_template_kwargs") or {},
             )
+            if os.environ.get("INFINILM_PREP_TRACE"):
+                print(f"[PREP] {(time.time()-_t_prep)*1000:.1f}ms {request_id}", flush=True)
             parser = self._agent_parser(data, req)
 
             yield sse_json(
@@ -476,6 +526,8 @@ class InferenceServer:
                 timeout=DEFAULT_STREAM_TIMEOUT,
                 request_timeout=DEFAULT_REQUEST_TIMEOUT,
             ):
+                if os.environ.get("INFINILM_TOK_TRACE"):
+                    print(f"[TOK] {time.time():.6f} {request_id}", flush=True)
                 # Check client disconnect
                 if await http_request.is_disconnected():
                     logger.info(f"Client disconnected for request {request_id}")
@@ -674,6 +726,209 @@ class InferenceServer:
             # req.close() is handled by stream_request.finally.
             if req and not req.is_finished():
                 self.engine.add_aborted_req(req, _abort_reason)
+
+    def _completion_prompt_kwargs(self, data: dict) -> dict:
+        """Normalize the OpenAI ``prompt`` field into engine kwargs.
+
+        Supports ``str``, ``List[int]`` (token ids), ``List[str]`` and
+        ``List[List[int]]`` with a single element (the common vllm bench case).
+        """
+        prompt = data.get("prompt")
+        if prompt is None:
+            prompt = data.get("text")
+        if prompt is None:
+            raise ValueError("No prompt provided")
+        if isinstance(prompt, str):
+            return {"prompt": prompt, "prompt_token_ids": None}
+        if isinstance(prompt, (list, tuple)):
+            if len(prompt) == 0:
+                raise ValueError("Empty prompt")
+            first = prompt[0]
+            if isinstance(first, (list, tuple)):
+                if len(prompt) != 1:
+                    raise ValueError("batching is not supported; send one prompt")
+                ids = list(first)
+                if not all(isinstance(item, int) for item in ids):
+                    raise ValueError("prompt token ids must be integers")
+                return {"prompt": None, "prompt_token_ids": ids}
+            if isinstance(first, int):
+                return {
+                    "prompt": None,
+                    "prompt_token_ids": [int(item) for item in prompt],
+                }
+            if isinstance(first, str):
+                if len(prompt) != 1:
+                    raise ValueError("batching is not supported; send one prompt")
+                return {"prompt": first, "prompt_token_ids": None}
+        raise ValueError(f"unsupported prompt type: {type(prompt)!r}")
+
+    def _completion_response(self, request_id, text, finish_reason, req):
+        prompt_tokens = req.get_prompt_length()
+        completion_tokens = req.get_num_generated_tokens()
+        return {
+            "id": request_id,
+            "object": "text_completion",
+            "created": int(time.time()),
+            "model": self.model_id,
+            "choices": [
+                {
+                    "index": 0,
+                    "text": text,
+                    "logprobs": None,
+                    "finish_reason": finish_reason,
+                }
+            ],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": req.get_total_length(),
+            },
+        }
+
+    def _completion_chunk(self, request_id, text, finish_reason=None):
+        return {
+            "id": request_id,
+            "object": "text_completion",
+            "created": int(time.time()),
+            "model": self.model_id,
+            "choices": [
+                {
+                    "index": 0,
+                    "text": text or "",
+                    "logprobs": None,
+                    "finish_reason": finish_reason,
+                }
+            ],
+        }
+
+    async def _completion(self, request_id: str, data: dict, http_request: Request):
+        """Handle non-streaming text completion request."""
+        req = None
+        _abort_reason = FinishReason.CANCELED
+        try:
+            prompt_kwargs = self._completion_prompt_kwargs(data)
+            sampling_params = self._build_sampling_params(data)
+            req = self.engine.add_request(
+                messages=None,
+                apply_chat_template=False,
+                add_generation_prompt=False,
+                prompt=prompt_kwargs["prompt"],
+                prompt_token_ids=prompt_kwargs["prompt_token_ids"],
+                sampling_params=sampling_params,
+                request_id=request_id,
+                request_data=data,
+            )
+
+            output_text = ""
+            async for token_output in self.engine.stream_request(
+                req,
+                timeout=DEFAULT_STREAM_TIMEOUT,
+                request_timeout=DEFAULT_REQUEST_TIMEOUT,
+            ):
+                if await http_request.is_disconnected():
+                    logger.info(f"Client disconnected for request {request_id}")
+                    break
+                if token_output.finish_reason == FinishReason.TIMEOUT:
+                    _abort_reason = FinishReason.TIMEOUT
+                    logger.warning(f"Request {request_id} exceeded its deadline")
+                    if req and not req.is_finished():
+                        self.engine.add_aborted_req(req, FinishReason.TIMEOUT)
+                    return JSONResponse(
+                        content={
+                            "error": {
+                                "message": "Request deadline exceeded",
+                                "type": "timeout_error",
+                            }
+                        },
+                        status_code=504,
+                    )
+                if token_output.token_text:
+                    output_text += token_output.token_text
+                if token_output.finished:
+                    break
+
+            finish_reason = self._convert_finish_reason(req.finish_reason) or "stop"
+            return self._completion_response(
+                request_id, output_text.strip(), finish_reason, req
+            )
+
+        except asyncio.CancelledError:
+            logger.info(f"Request {request_id} was cancelled")
+            raise
+        except Exception as e:
+            logger.error(f"Completion error for {request_id}: {e}", exc_info=True)
+            _abort_reason = FinishReason.ERROR
+            return JSONResponse(content={"error": str(e)}, status_code=500)
+        finally:
+            if req and not req.is_finished():
+                self.engine.add_aborted_req(req, _abort_reason)
+
+    async def _stream_completion(self, request_id: str, data: dict, http_request: Request):
+        """Handle streaming text completion request (SSE, text_completion chunks)."""
+        req = None
+        include_usage = bool((data.get("stream_options") or {}).get("include_usage"))
+        try:
+            prompt_kwargs = self._completion_prompt_kwargs(data)
+            sampling_params = self._build_sampling_params(data)
+            req = self.engine.add_request(
+                messages=None,
+                apply_chat_template=False,
+                add_generation_prompt=False,
+                prompt=prompt_kwargs["prompt"],
+                prompt_token_ids=prompt_kwargs["prompt_token_ids"],
+                sampling_params=sampling_params,
+                request_id=request_id,
+                request_data=data,
+            )
+
+            async for token_output in self.engine.stream_request(
+                req,
+                timeout=DEFAULT_STREAM_TIMEOUT,
+                request_timeout=DEFAULT_REQUEST_TIMEOUT,
+            ):
+                if await http_request.is_disconnected():
+                    break
+                if token_output.finish_reason == FinishReason.TIMEOUT:
+                    if req and not req.is_finished():
+                        self.engine.add_aborted_req(req, FinishReason.TIMEOUT)
+                    yield sse_json(
+                        {
+                            "error": {
+                                "message": "Request deadline exceeded",
+                                "type": "timeout_error",
+                            }
+                        }
+                    )
+                    yield "data: [DONE]\n\n"
+                    return
+                if token_output.token_text:
+                    yield sse_json(
+                        self._completion_chunk(request_id, token_output.token_text)
+                    )
+                if token_output.finished:
+                    break
+
+            finish_reason = self._convert_finish_reason(req.finish_reason) or "stop"
+            yield sse_json(
+                self._completion_chunk(request_id, "", finish_reason=finish_reason)
+            )
+            if include_usage:
+                response = self._completion_response(
+                    request_id, "", finish_reason, req
+                )
+                response["choices"] = []
+                yield sse_json(response)
+            yield "data: [DONE]\n\n"
+
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"Stream completion error for {request_id}: {e}", exc_info=True)
+            yield sse_json(error_json(e))
+            yield "data: [DONE]\n\n"
+        finally:
+            if req and not req.is_finished():
+                self.engine.add_aborted_req(req, FinishReason.CANCELED)
 
     def _agent_parser(self, data, req):
         if self.tool_call_parser == "none":
